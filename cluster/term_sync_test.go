@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -88,5 +89,78 @@ func TestBroadcastLeaderUnknownLeaderAdvancesTerm(t *testing.T) {
 	assert.NoError(t, err)
 	assert.False(t, resp.Success, "unknown leader must not be accepted")
 	assert.Equal(t, 100, c.GetMyTerm())
+	assert.Nil(t, c.GetLeaderNode())
+}
+
+// TestSignLeaderNeverLowersTerm checks that signing a leader concurrently with term advances never moves the term backwards.
+func TestSignLeaderNeverLowersTerm(t *testing.T) {
+	c := newTermTestCluster(t)
+	peer := newNode("127.0.0.1:9001", "node-1", 1)
+	c.allNode.Store(peer.name, peer)
+	c.aliveNodes.Store(peer.name, peer)
+
+	var wg sync.WaitGroup
+	for i := 1; i <= 200; i++ {
+		wg.Add(2)
+		go func(term int64) {
+			defer wg.Done()
+			c.advanceTerm(term)
+		}(int64(i * 10))
+		go func(term int) {
+			defer wg.Done()
+			c.signLeader(peer, term)
+		}(i)
+	}
+	wg.Wait()
+	assert.Equal(t, 2000, c.GetMyTerm())
+}
+
+// TestBroadcastLeaderRejectsWhenSignFails checks that a closed cluster does not acknowledge a leader it did not sign.
+func TestBroadcastLeaderRejectsWhenSignFails(t *testing.T) {
+	c := newTermTestCluster(t)
+	peer := newNode("127.0.0.1:9001", "node-1", 1)
+	c.allNode.Store(peer.name, peer)
+	c.aliveNodes.Store(peer.name, peer)
+	atomic.StoreUint32(&c.sate, closed)
+
+	resp, err := newClusterServiceServer(c).BroadcastLeader(context.Background(), &proto.BroadcastLeaderRequest{
+		NodeName:       "node-1",
+		LeaderNodeName: "node-1",
+		Term:           5,
+	})
+	assert.NoError(t, err)
+	assert.False(t, resp.Success)
+	assert.Nil(t, c.GetLeaderNode())
+}
+
+// TestHeartbeatExitKeepsNewRunStreams checks that a stale heartbeat loop only stops its own stream manager.
+func TestHeartbeatExitKeepsNewRunStreams(t *testing.T) {
+	c := newTermTestCluster(t)
+	oldRun := newHeartbeatStreamManager(c)
+	newRun := newHeartbeatStreamManager(c)
+	var stopped atomic.Bool
+	newRun.streams.Store("node-1", &streamEntry{cancel: func() { stopped.Store(true) }})
+	c.heartbeatStreams.Store(newRun)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c.heartbeat(ctx, oldRun)
+
+	assert.False(t, stopped.Load())
+}
+
+// TestClosedClusterIsNotResurrected checks that signLeader and releaseLeader never move a closed cluster out of closed.
+func TestClosedClusterIsNotResurrected(t *testing.T) {
+	c := newTermTestCluster(t)
+	peer := newNode("127.0.0.1:9001", "node-1", 1)
+	c.allNode.Store(peer.name, peer)
+	c.aliveNodes.Store(peer.name, peer)
+	atomic.StoreUint32(&c.sate, closed)
+
+	assert.False(t, c.signLeader(peer, 10))
+	assert.False(t, c.signLeader(c.curNode, 10))
+	c.releaseLeader()
+
+	assert.True(t, c.IsClosed())
 	assert.Nil(t, c.GetLeaderNode())
 }

@@ -30,16 +30,17 @@ import (
 
 type heartbeatStreamManager struct {
 	cluster    *Cluster
+	ctx        context.Context
 	streams    sync.Map
 	generation atomic.Int64
 }
 
 func newHeartbeatStreamManager(c *Cluster) *heartbeatStreamManager {
-	return &heartbeatStreamManager{cluster: c}
+	return &heartbeatStreamManager{cluster: c, ctx: c.getCtx()}
 }
 
 func (m *heartbeatStreamManager) startStream(node *Node) {
-	ctx, cancel := context.WithCancel(m.cluster.getCtx())
+	ctx, cancel := context.WithCancel(m.ctx)
 	gen := m.generation.Add(1)
 
 	entry := &streamEntry{
@@ -116,7 +117,7 @@ func (m *heartbeatStreamManager) sendHeartbeat(nodeName string, term int32) bool
 		// Recreate the stream so a stale acknowledgement cannot be attributed to a newer heartbeat.
 		m.stopStream(nodeName)
 		return false
-	case <-m.cluster.getCtx().Done():
+	case <-m.ctx.Done():
 		entry.clearAck(ackCh)
 		return false
 	}

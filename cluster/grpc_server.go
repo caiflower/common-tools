@@ -111,9 +111,12 @@ func (s *clusterServiceServer) BroadcastLeader(ctx context.Context, req *proto.B
 			c.requestReloadNodes()
 		}
 		if leaderNode != nil {
-			resp.Success = true
-			c.signLeader(leaderNode, int(req.Term))
-			resp.LeaderNodeName = req.LeaderNodeName
+			if c.signLeader(leaderNode, int(req.Term)) {
+				resp.Success = true
+				resp.LeaderNodeName = req.LeaderNodeName
+			} else {
+				resp.Term = int32(c.GetMyTerm())
+			}
 		}
 	}
 

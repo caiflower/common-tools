@@ -149,6 +149,7 @@ type Cluster struct {
 	aliveNodes               *sync.Map      // 所有存活的节点
 	term                     atomic.Int64   // 当前任期
 	lastReloadRequest        atomic.Int64   // last passive reload time (UnixNano)
+	reloadLock               sync.Mutex     // serializes membership reloads
 	sate                     uint32         // 集群状态
 	grpcServer               *grpc.Server   // gRPC 服务端
 	logger                   logger.ILog    // 日志框架
@@ -380,9 +381,10 @@ func (c *Cluster) Start() error {
 	case modeCluster:
 		fallthrough
 	default:
-		c.heartbeatStreams.Store(newHeartbeatStreamManager(c))
+		hbManager := newHeartbeatStreamManager(c)
+		c.heartbeatStreams.Store(hbManager)
 		go c.fighting()
-		go c.heartbeat(ctx)
+		go c.heartbeat(ctx, hbManager)
 	}
 
 	// 开始消费事件
@@ -641,17 +643,20 @@ func (c *Cluster) RemoveJobTracker(v JobTracker) {
 }
 
 func (c *Cluster) loadNodes() {
-	// clear all node and reload
-	c.allNode.Clear()
-
-	var addresses []string
-	replicasDiscovery := &c.config.ReplicasDiscovery
-
 	// Redis 模式：节点信息从 Redis 中动态获取，跳过配置文件加载
 	if c.config.Mode == modeRedis {
+		c.allNode.Clear()
 		c.logger.Info("[cluster] redis mode: nodes will be discovered from Redis dynamically")
 		return
 	}
+
+	type member struct {
+		name string
+		node *Node
+	}
+	var members []member
+	var addresses []string
+	replicasDiscovery := &c.config.ReplicasDiscovery
 
 	if c.enableReplicasDiscovery() {
 		replicas := c.discoverReplicasFromDNS()
@@ -664,15 +669,14 @@ func (c *Cluster) loadNodes() {
 		for i := 0; i < replicas; i++ {
 			domain := strings.Replace(replicasDiscovery.DomainPatten, "{suf}", strconv.Itoa(i), 1)
 			address := fmt.Sprintf("%s:%d", domain, replicasDiscovery.Port)
-			node := newNode(address, domain, c.config.Timeout.Seconds()/3)
-			c.allNode.Store(domain, node)
+			members = append(members, member{domain, newNode(address, domain, c.config.Timeout.Seconds()/3)})
 			addresses = append(addresses, address)
 		}
 	} else {
 		for _, n := range c.config.Nodes {
 			address := n.IP + ":" + strconv.Itoa(n.Port)
 			node := newNode(address, n.Name, c.config.Timeout.Seconds()/3)
-			c.allNode.Store(n.Name, node)
+			members = append(members, member{n.Name, node})
 			addresses = append(addresses, address)
 
 			// debug
@@ -680,6 +684,11 @@ func (c *Cluster) loadNodes() {
 				c.curNode = node
 			}
 		}
+	}
+
+	c.allNode.Clear()
+	for _, m := range members {
+		c.allNode.Store(m.name, m.node)
 	}
 
 	c.ensureCurrentNodeInMembership()
@@ -912,15 +921,16 @@ func (c *Cluster) listen() error {
 		serverOpts = append(serverOpts, grpc.Creds(creds))
 	}
 
-	c.grpcServer = grpc.NewServer(serverOpts...)
-	proto.RegisterClusterServiceServer(c.grpcServer, newClusterServiceServer(c))
+	srv := grpc.NewServer(serverOpts...)
+	c.grpcServer = srv
+	proto.RegisterClusterServiceServer(srv, newClusterServiceServer(c))
 
 	for name, sd := range c.registeredServices {
-		c.grpcServer.RegisterService(sd, c.registeredImpls[name])
+		srv.RegisterService(sd, c.registeredImpls[name])
 	}
 
 	go func() {
-		if err := c.grpcServer.Serve(lis); err != nil {
+		if err := srv.Serve(lis); err != nil {
 			c.logger.Error("[cluster] grpc server serve failed: %v", err)
 		}
 	}()
@@ -1031,7 +1041,7 @@ func (c *Cluster) fightingWithRetry(retryCount int) {
 
 			if int(maxTerm) >= c.GetMyTerm() {
 				c.logger.Info("[cluster] update term to %d from other node", maxTerm)
-				c.term.Store(int64(maxTerm))
+				c.advanceTerm(int64(maxTerm))
 				break
 			}
 		} else {
@@ -1052,8 +1062,7 @@ func (c *Cluster) fightingWithRetry(retryCount int) {
 		return
 	}
 
-	nextTerm := int(c.term.Load()) + 1
-	c.term.Store(int64(nextTerm))
+	nextTerm := int(c.term.Add(1))
 	c.logger.Info("[cluster] node %s term %d begin requesting votes", c.curNode.name, nextTerm)
 	c.createEvent(eventNameElectionStart, "")
 	defer func() {
@@ -1127,7 +1136,7 @@ func (c *Cluster) fightingWithRetry(retryCount int) {
 	}
 }
 
-func (c *Cluster) heartbeat(ctx context.Context) {
+func (c *Cluster) heartbeat(ctx context.Context, m *heartbeatStreamManager) {
 	defer e.OnError("cluster heartbeat")
 
 	leaderHeartbeatInterval := c.config.Timeout / 3
@@ -1142,18 +1151,11 @@ func (c *Cluster) heartbeat(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			if m := c.heartbeatStreams.Load(); m != nil {
-				m.stopAll()
-			}
+			m.stopAll()
 			return
 		case <-ticker.C:
 			if c.IsLeader() {
 				c.logger.Trace("[cluster] leader %s sending heartbeat", c.GetMyName())
-
-				m := c.heartbeatStreams.Load()
-				if m == nil {
-					continue
-				}
 
 				c.aliveNodes.Range(func(key, value interface{}) bool {
 					nodeName := key.(string)
@@ -1210,9 +1212,7 @@ func (c *Cluster) heartbeat(ctx context.Context) {
 
 				ticker.Reset(leaderHeartbeatInterval)
 			} else if c.IsFollower() {
-				if m := c.heartbeatStreams.Load(); m != nil {
-					m.stopAll()
-				}
+				m.stopAll()
 				if !c.IsReady() || c.GetLeaderNode() == nil {
 					c.logger.Info("[cluster] follower %s not ready, triggering election", c.GetMyName())
 					go c.fighting()
@@ -1324,7 +1324,7 @@ func (c *Cluster) signLeader(node *Node, term int) bool {
 		return false
 	}
 
-	if term < c.GetMyTerm() {
+	if !c.advanceTermUnlessStale(int64(term)) {
 		c.leaderLock.Unlock()
 		return false
 	}
@@ -1358,7 +1358,6 @@ func (c *Cluster) signLeader(node *Node, term int) bool {
 
 	c.lostLeaderTime = time.Time{}
 	c.leaderNode = node
-	c.term.Store(int64(term))
 	c.leaderLock.Unlock()
 
 	for _, ev := range eventsToSend {
@@ -1415,6 +1414,19 @@ func (c *Cluster) releaseLeader() {
 	}
 }
 
+// advanceTermUnlessStale atomically raises the term to term, or reports false if the current term is already higher.
+func (c *Cluster) advanceTermUnlessStale(term int64) bool {
+	for {
+		cur := c.term.Load()
+		if term < cur {
+			return false
+		}
+		if term == cur || c.term.CompareAndSwap(cur, term) {
+			return true
+		}
+	}
+}
+
 // advanceTerm raises the local term to term; it never lowers it.
 func (c *Cluster) advanceTerm(term int64) {
 	for {
@@ -1437,8 +1449,12 @@ func (c *Cluster) requestReloadNodes() {
 		return
 	}
 	safego.Go(func() {
+		if c.IsClosed() || !c.reloadLock.TryLock() {
+			return
+		}
+		defer c.reloadLock.Unlock()
 		c.logger.Info("[cluster] membership looks stale (unknown leader), reloading nodes")
-		c.reloadAllNodes(nil)
+		_, _ = c.doReloadNodes()
 	})
 }
 
@@ -1531,7 +1547,7 @@ func (c *Cluster) consumeEvent(events <-chan *event, closeSuccess chan bool) {
 				return true
 			})
 		case eventNameClose:
-			close(c.closeSuccess)
+			close(closeSuccess)
 			c.logger.Debug("[cluster] %s closed, status=%s", ev.nodeName, getStatusName(ev.clusterStat))
 		default:
 			c.logger.Warn("[cluster] unknown event type: %s", ev.name)
@@ -1709,6 +1725,12 @@ func (c *Cluster) callRemoteFunc(f *FuncSpec) {
 }
 
 func (c *Cluster) reloadAllNodes(_ interface{}) (interface{}, error) {
+	c.reloadLock.Lock()
+	defer c.reloadLock.Unlock()
+	return c.doReloadNodes()
+}
+
+func (c *Cluster) doReloadNodes() (interface{}, error) {
 	c.logger.Info("[cluster] reloading all nodes")
 	c.loadNodes()
 	c.reconnect()
@@ -1732,7 +1754,7 @@ func (c *Cluster) getHeadlessServiceDomain() string {
 // K8s headless service 的 DNS 解析返回所有 ready pod 的 IP 列表，len 即为副本数。
 func (c *Cluster) discoverReplicasFromDNS() int {
 	domain := c.getHeadlessServiceDomain()
-	c.logger.Info("[cluster] discovering replicas from DNS, domain=%s", domain)
+	c.logger.Debug("[cluster] discovering replicas from DNS, domain=%s", domain)
 
 	if domain == "" {
 		return 0
