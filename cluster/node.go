@@ -31,26 +31,23 @@ type Node struct {
 	name              string // 节点名称
 	connectLock       sync.RWMutex
 	grpcClient        *grpcNodeClient // gRPC 客户端连接
-	heartbreakLock    sync.RWMutex
+	heartbeatLock     sync.RWMutex
 	heartbeat         time.Time // 主节点发送给自己的心跳时间
 	lastHeartbeatOk   bool      // 上次心跳是否成功
 	heartbeatFailures int       // 心跳失败次数统计
-	heartbeatInterval float64
 }
 
-func newNode(address, name string, heartbeatInterval float64) *Node {
+func newNode(address, name string, _ float64) *Node {
 	return &Node{
-		address:           address,
-		name:              name,
-		lastHeartbeatOk:   true,
-		heartbeatFailures: 0,
-		heartbeatInterval: heartbeatInterval,
+		address:         address,
+		name:            name,
+		lastHeartbeatOk: true,
 	}
 }
 
 func (n *Node) clean() {
-	n.heartbreakLock.Lock()
-	defer n.heartbreakLock.Unlock()
+	n.heartbeatLock.Lock()
+	defer n.heartbeatLock.Unlock()
 
 	n.heartbeat = time.Time{}
 	n.lastHeartbeatOk = false
@@ -67,8 +64,8 @@ func (n *Node) getGRPCConn() grpc.ClientConnInterface {
 }
 
 func (n *Node) updateHeartbeat() {
-	n.heartbreakLock.Lock()
-	defer n.heartbreakLock.Unlock()
+	n.heartbeatLock.Lock()
+	defer n.heartbeatLock.Unlock()
 
 	n.heartbeat = time.Now()
 	n.lastHeartbeatOk = true
@@ -76,8 +73,8 @@ func (n *Node) updateHeartbeat() {
 }
 
 func (n *Node) updateHeartbeatFailed() {
-	n.heartbreakLock.Lock()
-	defer n.heartbreakLock.Unlock()
+	n.heartbeatLock.Lock()
+	defer n.heartbeatLock.Unlock()
 
 	n.lastHeartbeatOk = false
 	if n.heartbeatFailures < 10 {
@@ -86,43 +83,40 @@ func (n *Node) updateHeartbeatFailed() {
 }
 
 func (n *Node) resetHeartbeatOnLeaderChange() {
-	n.heartbreakLock.Lock()
-	defer n.heartbreakLock.Unlock()
+	n.heartbeatLock.Lock()
+	defer n.heartbeatLock.Unlock()
 
 	n.lastHeartbeatOk = true
 	n.heartbeatFailures = 0
 }
 
 func (n *Node) getHeartbeatFailures() int {
-	n.heartbreakLock.RLock()
-	defer n.heartbreakLock.RUnlock()
+	n.heartbeatLock.RLock()
+	defer n.heartbeatLock.RUnlock()
 
 	return n.heartbeatFailures
 }
 
 func (n *Node) isHeartbeatZero() bool {
-	n.heartbreakLock.RLock()
-	defer n.heartbreakLock.RUnlock()
+	n.heartbeatLock.RLock()
+	defer n.heartbeatLock.RUnlock()
 
 	return n.heartbeat.IsZero()
 }
 
 func (n *Node) getHealthScore() int {
-	n.heartbreakLock.RLock()
-	defer n.heartbreakLock.RUnlock()
+	n.heartbeatLock.RLock()
+	defer n.heartbeatLock.RUnlock()
 
 	if n.heartbeat.IsZero() {
 		return 0
 	}
-
 	if n.heartbeatFailures > 3 {
 		return max(0, 100-n.heartbeatFailures*20)
 	}
-
 	if !n.lastHeartbeatOk {
 		return 50
 	}
-
 	return 100
 }
 
@@ -138,42 +132,50 @@ func (n *Node) getGrpcClient() *grpcNodeClient {
 	return n.grpcClient
 }
 
-func (n *Node) askLeader(ctx context.Context, req *proto.AskLeaderRequest) (*proto.AskLeaderResponse, error) {
+func (n *Node) requireGrpcClient() (*grpcNodeClient, error) {
 	client := n.getGrpcClient()
 	if client == nil {
 		return nil, fmt.Errorf("connection for cluster node %s is not ready", n.name)
+	}
+	return client, nil
+}
+
+func (n *Node) askLeader(ctx context.Context, req *proto.AskLeaderRequest) (*proto.AskLeaderResponse, error) {
+	client, err := n.requireGrpcClient()
+	if err != nil {
+		return nil, err
 	}
 	return client.AskLeader(ctx, req)
 }
 
 func (n *Node) askVote(ctx context.Context, req *proto.AskVoteRequest) (*proto.AskVoteResponse, error) {
-	client := n.getGrpcClient()
-	if client == nil {
-		return nil, fmt.Errorf("connection for cluster node %s is not ready", n.name)
+	client, err := n.requireGrpcClient()
+	if err != nil {
+		return nil, err
 	}
 	return client.AskVote(ctx, req)
 }
 
 func (n *Node) broadcastLeader(ctx context.Context, req *proto.BroadcastLeaderRequest) (*proto.BroadcastLeaderResponse, error) {
-	client := n.getGrpcClient()
-	if client == nil {
-		return nil, fmt.Errorf("connection for cluster node %s is not ready", n.name)
+	client, err := n.requireGrpcClient()
+	if err != nil {
+		return nil, err
 	}
 	return client.BroadcastLeader(ctx, req)
 }
 
 func (n *Node) remoteCall(ctx context.Context, req *proto.RemoteCallRequest) (*proto.RemoteCallResponse, error) {
-	client := n.getGrpcClient()
-	if client == nil {
-		return nil, fmt.Errorf("connection for cluster node %s is not ready", n.name)
+	client, err := n.requireGrpcClient()
+	if err != nil {
+		return nil, err
 	}
 	return client.RemoteCall(ctx, req)
 }
 
 func (n *Node) heartbeatStream(ctx context.Context) (proto.ClusterService_HeartbeatClient, error) {
-	client := n.getGrpcClient()
-	if client == nil {
-		return nil, fmt.Errorf("connection for cluster node %s is not ready", n.name)
+	client, err := n.requireGrpcClient()
+	if err != nil {
+		return nil, err
 	}
 	return client.Heartbeat(ctx)
 }
@@ -188,8 +190,8 @@ func (n *Node) close() {
 }
 
 func (n *Node) isReady(timeout time.Duration) bool {
-	n.heartbreakLock.RLock()
-	defer n.heartbreakLock.RUnlock()
+	n.heartbeatLock.RLock()
+	defer n.heartbeatLock.RUnlock()
 
 	return n.heartbeat.Add(timeout).After(time.Now())
 }

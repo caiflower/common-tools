@@ -25,43 +25,39 @@ import (
 
 	"github.com/caiflower/common-tools/pkg/crontab"
 	"github.com/caiflower/common-tools/pkg/json"
-	"github.com/caiflower/common-tools/pkg/logger"
 	redisv2 "github.com/caiflower/common-tools/redis/v2"
 	"github.com/redis/go-redis/v9"
 )
 
-// redisKeyNodes 返回节点索引 set key
 func (c *Cluster) redisKeyNodes() string {
 	return "{" + c.config.RedisDiscovery.DataPath + "}:Nodes"
 }
 
-// redisKeyNode 返回指定节点的注册 key
 func (c *Cluster) redisKeyNode(nodeName string) string {
 	return c.redisKeyNodes() + ":" + nodeName
 }
 
-// redisKeyElection 返回选举 key
 func (c *Cluster) redisKeyElection() string {
 	return "{" + c.config.RedisDiscovery.DataPath + "}:Election"
 }
 
-const redisRenewLeaderLeaseScript = `
+const (
+	redisOpRenewLeaderLease     = "renewLeaderLease"
+	redisRenewLeaderLeaseScript = `
 if redis.call("GET", KEYS[1]) == ARGV[1] then
 	return redis.call("PEXPIRE", KEYS[1], ARGV[2])
 end
 return 0
 `
 
-const redisOpRenewLeaderLease = "renewLeaderLease"
-
-const redisRemoveMissingNodeScript = `
+	redisOpRemoveMissingNode     = "removeMissingNode"
+	redisRemoveMissingNodeScript = `
 if redis.call("EXISTS", KEYS[1]) == 0 then
 	return redis.call("SREM", KEYS[2], ARGV[1])
 end
 return 0
 `
-
-const redisOpRemoveMissingNode = "removeMissingNode"
+)
 
 func (c *Cluster) redisClusterStartUp() {
 	if err := c.initRedisScriptManager(c.getCtx()); err != nil {
@@ -69,11 +65,8 @@ func (c *Cluster) redisClusterStartUp() {
 		return
 	}
 
-	// 注册节点到 Redis
 	go c.redisRegisterNode()
-	// 获取主节点
 	go c.redisSyncLeader()
-	// 同步节点信息
 	go c.redisSyncNodes()
 }
 
@@ -84,25 +77,31 @@ type NodeInfo struct {
 	Timestamp int64  `json:"timestamp"`
 }
 
+func (c *Cluster) runPeriodicJob(ctx context.Context, name, stopMsg string, interval time.Duration, fn func()) {
+	job := crontab.NewRegularJob(name, fn, crontab.WithInterval(interval), crontab.WithImmediately())
+	job.Run()
+
+	<-ctx.Done()
+	c.logger.Info("%s", stopMsg)
+	job.Stop()
+}
+
 // redisRegisterNode 注册节点到 Redis 并定期续约
 func (c *Cluster) redisRegisterNode() {
 	key := c.redisKeyNode(c.GetMyName())
+	c.runPeriodicJob(
+		c.getCtx(),
+		"redisNodeHeartbeat",
+		"[cluster-redis] node heartbeat stopped",
+		c.config.RedisDiscovery.NodeHeartbeatPeriod,
+		func() {
+			if err := c.doRegisterNode(key); err != nil {
+				c.logger.Error("[cluster-redis] renew node failed: %v", err)
+			}
+		},
+	)
 
-	fn := func() {
-		if err := c.doRegisterNode(key); err != nil {
-			c.logger.Error("[cluster-redis] renew node failed: %v", err)
-		}
-	}
-
-	job := crontab.NewRegularJob("redisNodeHeartbeat", fn, crontab.WithInterval(c.config.RedisDiscovery.NodeHeartbeatPeriod), crontab.WithImmediately())
-	job.Run()
-
-	<-c.getCtx().Done()
-	c.logger.Info("[cluster-redis] node heartbeat stopped")
-	job.Stop()
-
-	// 退出时删除节点注册信息
-	// 注意：此时 c.ctx 已被 cancel，使用 context.TODO() 确保删除操作能执行完成，避免注册信息残留
+	// 退出时删除节点注册信息：此时 c.ctx 已被 cancel，使用 context.TODO() 确保删除操作完成
 	if err := c.Redis.Cmd().SRem(context.TODO(), c.redisKeyNodes(), c.GetMyName()).Err(); err != nil {
 		c.logger.Warn("[cluster-redis] remove node index failed: %v", err)
 	}
@@ -111,7 +110,6 @@ func (c *Cluster) redisRegisterNode() {
 	}
 }
 
-// doRegisterNode 执行节点注册/续约
 func (c *Cluster) doRegisterNode(key string) error {
 	nodeInfo := NodeInfo{
 		Name:      c.GetMyName(),
@@ -124,7 +122,6 @@ func (c *Cluster) doRegisterNode(key string) error {
 		return fmt.Errorf("marshal node info failed: %w", err)
 	}
 
-	// Use SET with TTL for registration and renewal
 	if err := c.Redis.Cmd().Set(c.getCtx(), key, string(data), c.config.RedisDiscovery.NodeRegisterTTL).Err(); err != nil {
 		return fmt.Errorf("set node info failed: %w", err)
 	}
@@ -137,23 +134,20 @@ func (c *Cluster) doRegisterNode(key string) error {
 	return nil
 }
 
-// redisSyncNodes 从 Redis 同步节点信息
 func (c *Cluster) redisSyncNodes() {
-	fn := func() {
-		if err := c.doSyncNodes(); err != nil {
-			c.logger.Error("[cluster-redis] sync nodes failed: %v", err)
-		}
-	}
-
-	job := crontab.NewRegularJob("redisSyncNodes", fn, crontab.WithInterval(c.config.RedisDiscovery.NodeSyncInterval), crontab.WithImmediately())
-	job.Run()
-
-	<-c.getCtx().Done()
-	c.logger.Info("[cluster-redis] node sync stopped")
-	job.Stop()
+	c.runPeriodicJob(
+		c.getCtx(),
+		"redisSyncNodes",
+		"[cluster-redis] node sync stopped",
+		c.config.RedisDiscovery.NodeSyncInterval,
+		func() {
+			if err := c.doSyncNodes(); err != nil {
+				c.logger.Error("[cluster-redis] sync nodes failed: %v", err)
+			}
+		},
+	)
 }
 
-// doSyncNodes 执行节点同步
 func (c *Cluster) doSyncNodes() error {
 	indexKey := c.redisKeyNodes()
 	nodeNames, err := c.Redis.Cmd().SMembers(c.getCtx(), indexKey).Result()
@@ -180,25 +174,19 @@ func (c *Cluster) doSyncNodes() error {
 			return fmt.Errorf("unmarshal node info failed, node=%s: %w", nodeName, err)
 		}
 
-		// 跳过自身节点，避免重复创建
 		if nodeInfo.Name == c.GetMyName() {
 			continue
 		}
 
-		node := newNode(nodeInfo.Address, nodeInfo.Name, c.config.Timeout.Seconds()/3)
-		newNodes[nodeInfo.Name] = node
+		newNodes[nodeInfo.Name] = newNode(nodeInfo.Address, nodeInfo.Name, c.config.Timeout.Seconds()/3)
 	}
 
-	// 更新节点列表
 	c.updateNodesFromRedis(newNodes)
-
 	c.logger.Debug("[cluster-redis] synced %d nodes from Redis", len(newNodes))
 	return nil
 }
 
-// updateNodesFromRedis 更新节点列表
 func (c *Cluster) updateNodesFromRedis(newNodes map[string]*Node) {
-	// 添加新节点
 	for name, node := range newNodes {
 		if _, exists := c.allNode.Load(name); !exists {
 			c.allNode.Store(name, node)
@@ -206,7 +194,6 @@ func (c *Cluster) updateNodesFromRedis(newNodes map[string]*Node) {
 		}
 	}
 
-	// 移除不存在的节点（除了自己）
 	c.allNode.Range(func(key, value interface{}) bool {
 		name := key.(string)
 		if name != c.GetMyName() {
@@ -219,12 +206,10 @@ func (c *Cluster) updateNodesFromRedis(newNodes map[string]*Node) {
 		return true
 	})
 
-	// 建立节点连接
 	c.reconnect()
 }
 
 func (c *Cluster) redisFighting() {
-	// 防止重复选举（类似 modeCluster 的 fightingState）
 	if !atomic.CompareAndSwapUint32(&c.redisFightingState, 0, 1) {
 		c.logger.Debug("[cluster-redis] election already running, skip")
 		return
@@ -237,14 +222,12 @@ func (c *Cluster) redisFighting() {
 	}()
 
 	key := c.redisKeyElection()
-
-	logger.Debug("[cluster-redis] redisFighting")
+	c.logger.Debug("[cluster-redis] redisFighting")
 	if err := c.redisFightingWithRetry(key, 0); err != nil {
 		c.logger.Error("[cluster-redis] election failed after retries: %v", err)
 	}
 }
 
-// redisFightingWithRetry 带重试的选主逻辑
 func (c *Cluster) redisFightingWithRetry(key string, retryCount int) error {
 	const maxRetries = 3
 
@@ -267,51 +250,49 @@ func (c *Cluster) redisFightingWithRetry(key string, retryCount int) error {
 func (c *Cluster) redisSyncLeader() {
 	key := c.redisKeyElection()
 
-	fn := func() {
-		leaderName, err := c.Redis.Cmd().Get(c.getCtx(), key).Result()
-		if err != nil {
-			if errors.Is(err, redis.Nil) {
-				c.releaseLeader()
-				// 重新开始选举
-				go c.redisFighting()
-			} else {
-				c.logger.Error("[cluster-redis] get leader name failed: %v", err)
-			}
-		} else {
-			if c.GetLeaderName() != leaderName {
-				node := c.GetNodeByName(leaderName)
-				if node == nil {
-					// leader 节点未在本地节点列表中，触发一次节点同步尝试发现该节点
-					c.logger.Warn("[cluster-redis] leader %s not found locally, triggering node sync", leaderName)
-					if syncErr := c.doSyncNodes(); syncErr != nil {
-						c.logger.Error("[cluster-redis] sync nodes for leader discovery failed: %v", syncErr)
-						return
-					}
-					node = c.GetNodeByName(leaderName)
+	c.runPeriodicJob(
+		c.getCtx(),
+		"redisSyncLeader",
+		"[cluster-redis] leader sync stopped",
+		c.config.RedisDiscovery.SyncLeaderInterval,
+		func() {
+			leaderName, err := c.Redis.Cmd().Get(c.getCtx(), key).Result()
+			if err != nil {
+				if errors.Is(err, redis.Nil) {
+					c.releaseLeader()
+					go c.redisFighting()
+				} else {
+					c.logger.Error("[cluster-redis] get leader name failed: %v", err)
 				}
-				if node == nil {
-					c.logger.Warn("[cluster-redis] leader %s still not found after sync", leaderName)
+				return
+			}
+
+			if c.GetLeaderName() == leaderName {
+				return
+			}
+
+			node := c.GetNodeByName(leaderName)
+			if node == nil {
+				c.logger.Warn("[cluster-redis] leader %s not found locally, triggering node sync", leaderName)
+				if syncErr := c.doSyncNodes(); syncErr != nil {
+					c.logger.Error("[cluster-redis] sync nodes for leader discovery failed: %v", syncErr)
 					return
 				}
-
-				if c.signLeader(node, 0) && c.IsLeader() {
-					// 看门狗续租
-					go c.redisWatchDog()
-				}
+				node = c.GetNodeByName(leaderName)
 			}
-		}
-	}
+			if node == nil {
+				c.logger.Warn("[cluster-redis] leader %s still not found after sync", leaderName)
+				return
+			}
 
-	job := crontab.NewRegularJob("redisSyncLeader", fn, crontab.WithInterval(c.config.RedisDiscovery.SyncLeaderInterval), crontab.WithImmediately())
-	job.Run()
-
-	<-c.getCtx().Done()
-	c.logger.Info("[cluster-redis] leader sync stopped")
-	job.Stop()
+			if c.signLeader(node, 0) && c.IsLeader() {
+				go c.redisWatchDog()
+			}
+		},
+	)
 }
 
 func (c *Cluster) redisWatchDog() {
-	// 防止重复启动 WatchDog
 	if !atomic.CompareAndSwapUint32(&c.redisWatchDogState, 0, 1) {
 		c.logger.Debug("[cluster-redis] watchdog already running, skip")
 		return
@@ -320,30 +301,28 @@ func (c *Cluster) redisWatchDog() {
 
 	key := c.redisKeyElection()
 	ctx, cancel := context.WithCancel(c.getCtx())
-	defer cancel() // 确保退出时取消 context
+	defer cancel()
 
-	fn := func() {
-		renewed, err := c.redisRenewLeaderLease(ctx, key, c.GetLeaderName())
-		if err != nil {
-			c.logger.Error("[cluster-redis] renew lease failed: %v", err)
-			c.releaseLeader()
-			cancel()
-			return
-		}
-
-		if !renewed {
-			c.logger.Warn("[cluster-redis] leader lease lost")
-			c.releaseLeader()
-			cancel()
-		}
-	}
-
-	job := crontab.NewRegularJob("redisWatchDog", fn, crontab.WithInterval(c.config.RedisDiscovery.ElectionInterval), crontab.WithImmediately())
-	job.Run()
-
-	<-ctx.Done()
-	c.logger.Info("[cluster-redis] watchdog stopped")
-	job.Stop()
+	c.runPeriodicJob(
+		ctx,
+		"redisWatchDog",
+		"[cluster-redis] watchdog stopped",
+		c.config.RedisDiscovery.ElectionInterval,
+		func() {
+			renewed, err := c.redisRenewLeaderLease(ctx, key, c.GetLeaderName())
+			if err != nil {
+				c.logger.Error("[cluster-redis] renew lease failed: %v", err)
+				c.releaseLeader()
+				cancel()
+				return
+			}
+			if !renewed {
+				c.logger.Warn("[cluster-redis] leader lease lost")
+				c.releaseLeader()
+				cancel()
+			}
+		},
+	)
 }
 
 func (c *Cluster) redisRenewLeaderLease(ctx context.Context, key, leaderName string) (bool, error) {

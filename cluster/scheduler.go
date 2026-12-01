@@ -33,7 +33,7 @@ type JobTracker interface {
 	// OnStartedFollowing is called when a LeaderElector client starts following
 	// leaderName is the name of leader
 	OnStartedFollowing(leaderName string)
-	// OnStartedFollowing is called when a LeaderElector client stops following
+	// OnStoppedFollowing is called when a LeaderElector client stops following
 	OnStoppedFollowing()
 }
 

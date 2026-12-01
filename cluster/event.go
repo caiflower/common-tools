@@ -16,6 +16,13 @@
 
 package cluster
 
+import (
+	"fmt"
+	"runtime/debug"
+	"sync/atomic"
+	"time"
+)
+
 const (
 	eventNameStartUp        = "StartUp"
 	eventNameSignMaster     = "SignMaster"
@@ -32,4 +39,92 @@ type event struct {
 	clusterStat uint32
 	nodeName    string
 	leaderName  string
+}
+
+func (c *Cluster) createEvent(name, leaderName string) {
+	c.eventMu.RLock()
+	defer c.eventMu.RUnlock()
+	if c.eventsClosed || c.events == nil {
+		return
+	}
+	if c.IsClosed() && name != eventNameClose {
+		return
+	}
+	select {
+	case c.events <- &event{name, atomic.LoadUint32(&c.state), c.GetMyName(), leaderName}:
+	case <-c.getCtx().Done():
+	}
+}
+
+func (c *Cluster) forEachJobTracker(fn func(JobTracker)) {
+	c.jobTrackers.Range(func(key, value interface{}) bool {
+		fn(value.(JobTracker))
+		return true
+	})
+}
+
+func (c *Cluster) consumeEvent(events <-chan *event, closeSuccess chan bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Printf("%s [ERROR] - Got a runtime error %s. %s\n%s", time.Now().Format("2006-01-02 15:04:05"), "consumeEvent", r, string(debug.Stack()))
+			go c.consumeEvent(events, closeSuccess)
+		}
+	}()
+
+	for ev := range events {
+		switch ev.name {
+		case eventNameStartUp:
+			c.logger.Debug("[cluster] %s started, status=%s", ev.nodeName, getStatusName(ev.clusterStat))
+		case eventNameSignFollower:
+			c.logger.Debug("[cluster] %s became follower, status=%s", ev.nodeName, getStatusName(ev.clusterStat))
+			c.updateMetrics(false)
+			c.forEachJobTracker(func(jt JobTracker) {
+				jt.OnStartedFollowing(ev.leaderName)
+			})
+		case eventNameSignMaster:
+			c.logger.Debug("[cluster] %s became leader, status=%s", ev.nodeName, getStatusName(ev.clusterStat))
+			c.updateMetrics(true)
+			c.forEachJobTracker(func(jt JobTracker) {
+				jt.OnStartedLeading()
+			})
+		case eventNameUnsignMaster:
+			c.logger.Debug("[cluster] %s stepped down as leader, status=%s", ev.nodeName, getStatusName(ev.clusterStat))
+			c.updateMetrics(false)
+			c.forEachJobTracker(func(jt JobTracker) {
+				jt.OnStoppedLeading()
+			})
+		case eventNameElectionStart:
+			c.logger.Debug("[cluster] %s election started, status=%s", ev.nodeName, getStatusName(ev.clusterStat))
+		case eventNameElectionFinish:
+			c.logger.Debug("[cluster] %s election finished, status=%s", ev.nodeName, getStatusName(ev.clusterStat))
+		case eventNameUnsignFollower:
+			c.logger.Debug("[cluster] %s lost leader, status=%s", ev.nodeName, getStatusName(ev.clusterStat))
+			c.updateMetrics(false)
+			c.forEachJobTracker(func(jt JobTracker) {
+				jt.OnStoppedFollowing()
+			})
+		case eventNameClose:
+			close(closeSuccess)
+			c.logger.Debug("[cluster] %s closed, status=%s", ev.nodeName, getStatusName(ev.clusterStat))
+		default:
+			c.logger.Warn("[cluster] unknown event type: %s", ev.name)
+		}
+	}
+}
+
+func getStatusName(s uint32) string {
+	switch s {
+	case closed:
+		return "closed"
+	case _init:
+		return "init"
+	case candidate:
+		return "candidate"
+	case follower:
+		return "follower"
+	case leader:
+		return "leader"
+	default:
+		return ""
+	}
 }

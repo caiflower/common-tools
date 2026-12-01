@@ -137,7 +137,7 @@ func TestBroadcastLeaderRejectsWhenSignFails(t *testing.T) {
 	peer := newNode("127.0.0.1:9001", "node-1", 1)
 	c.allNode.Store(peer.name, peer)
 	c.aliveNodes.Store(peer.name, peer)
-	atomic.StoreUint32(&c.sate, closed)
+	atomic.StoreUint32(&c.state, closed)
 
 	resp, err := newClusterServiceServer(c).BroadcastLeader(context.Background(), &proto.BroadcastLeaderRequest{
 		NodeName:       "node-1",
@@ -171,7 +171,7 @@ func TestClosedClusterIsNotResurrected(t *testing.T) {
 	peer := newNode("127.0.0.1:9001", "node-1", 1)
 	c.allNode.Store(peer.name, peer)
 	c.aliveNodes.Store(peer.name, peer)
-	atomic.StoreUint32(&c.sate, closed)
+	atomic.StoreUint32(&c.state, closed)
 
 	assert.False(t, c.signLeader(peer, 10))
 	assert.False(t, c.signLeader(c.curNode, 10))

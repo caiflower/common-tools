@@ -21,13 +21,73 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"net"
 	"os"
+	"time"
 
 	"github.com/caiflower/common-tools/cluster/proto"
 	"github.com/caiflower/common-tools/pkg/tools"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/protobuf/types/known/anypb"
 )
+
+func (c *Cluster) RegisterGRPCService(sd *grpc.ServiceDesc, ss interface{}) error {
+	if _, exists := c.registeredServices[sd.ServiceName]; exists {
+		return fmt.Errorf("gRPC service '%s' is already registered", sd.ServiceName)
+	}
+	if c.grpcServer != nil {
+		return fmt.Errorf("gRPC service '%s' cannot be registered after cluster has started, please register before Start()", sd.ServiceName)
+	}
+
+	c.registeredServices[sd.ServiceName] = registeredService{desc: sd, impl: ss}
+	return nil
+}
+
+func (c *Cluster) listen() error {
+	lis, err := net.Listen("tcp", c.curNode.address)
+	if err != nil {
+		return fmt.Errorf("listen on %s failed: %w", c.curNode.address, err)
+	}
+
+	serverOpts := []grpc.ServerOption{
+		grpc.KeepaliveParams(keepalive.ServerParameters{
+			Time:    30 * time.Second,
+			Timeout: 5 * time.Second,
+		}),
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+			MinTime:             15 * time.Second,
+			PermitWithoutStream: true,
+		}),
+		grpc.ChainUnaryInterceptor(append([]grpc.UnaryServerInterceptor{traceIdUnaryServerInterceptor(c.config.TraceIDKey)}, c.serverUnaryInterceptors...)...),
+		grpc.ChainStreamInterceptor(append([]grpc.StreamServerInterceptor{traceIdStreamServerInterceptor(c.config.TraceIDKey)}, c.serverStreamInterceptors...)...),
+	}
+	if c.config.TLS.Enabled {
+		creds, err := loadTLSServerCredentials(&c.config.TLS)
+		if err != nil {
+			_ = lis.Close()
+			return fmt.Errorf("load TLS server credentials failed: %w", err)
+		}
+		serverOpts = append(serverOpts, grpc.Creds(creds))
+	}
+
+	srv := grpc.NewServer(serverOpts...)
+	c.grpcServer = srv
+	proto.RegisterClusterServiceServer(srv, newClusterServiceServer(c))
+
+	for _, svc := range c.registeredServices {
+		srv.RegisterService(svc.desc, svc.impl)
+	}
+
+	go func() {
+		if err := srv.Serve(lis); err != nil {
+			c.logger.Error("[cluster] grpc server serve failed: %v", err)
+		}
+	}()
+
+	return nil
+}
 
 type clusterServiceServer struct {
 	proto.UnimplementedClusterServiceServer
@@ -50,13 +110,12 @@ func (s *clusterServiceServer) AskLeader(ctx context.Context, req *proto.AskLead
 		Success:  false,
 	}
 
-	if c.IsReady() && req.Term <= int32(c.GetMyTerm()) {
-		resp.Term = int32(c.GetMyTerm())
-		resp.LeaderNodeName = c.GetLeaderName()
+	if myTerm := int32(c.GetMyTerm()); req.Term <= myTerm {
+		resp.Term = myTerm
 		resp.Success = true
-	} else if req.Term <= int32(c.GetMyTerm()) {
-		resp.Term = int32(c.GetMyTerm())
-		resp.Success = true
+		if c.IsReady() {
+			resp.LeaderNodeName = c.GetLeaderName()
+		}
 	}
 
 	if _, ok := c.aliveNodes.Load(req.NodeName); !ok {
@@ -97,26 +156,23 @@ func (s *clusterServiceServer) BroadcastLeader(ctx context.Context, req *proto.B
 
 	if c.GetMyTerm() > int(req.Term) {
 		resp.Term = int32(c.GetMyTerm())
+		c.logger.Trace("[cluster] BroadcastLeader from %s, success=%v", req.NodeName, resp.Success)
+		return resp, nil
+	}
+
+	leaderNode, isAlive := c.findNode(req.LeaderNodeName)
+	if leaderNode == nil {
+		c.advanceTerm(int64(req.Term))
+		c.requestReloadNodes()
 	} else {
-		var leaderNode *Node
-		if v, ok := c.aliveNodes.Load(req.LeaderNodeName); ok {
-			leaderNode = v.(*Node)
-		} else if req.LeaderNodeName == c.GetMyName() {
-			leaderNode = c.curNode
-		} else if v, ok := c.allNode.Load(req.LeaderNodeName); ok {
-			leaderNode = v.(*Node)
+		if !isAlive && req.LeaderNodeName != c.GetMyName() {
 			c.triggerReconnect()
-		} else {
-			c.advanceTerm(int64(req.Term))
-			c.requestReloadNodes()
 		}
-		if leaderNode != nil {
-			if c.signLeader(leaderNode, int(req.Term)) {
-				resp.Success = true
-				resp.LeaderNodeName = req.LeaderNodeName
-			} else {
-				resp.Term = int32(c.GetMyTerm())
-			}
+		if c.signLeader(leaderNode, int(req.Term)) {
+			resp.Success = true
+			resp.LeaderNodeName = req.LeaderNodeName
+		} else {
+			resp.Term = int32(c.GetMyTerm())
 		}
 	}
 
@@ -234,10 +290,10 @@ func interfaceToAny(data interface{}) (*anypb.Any, error) {
 	}, nil
 }
 
-func loadTLSServerCredentials(cfg *TLSConfig) (credentials.TransportCredentials, error) {
+func buildBaseTLSConfig(cfg *TLSConfig, role string) (*tls.Config, *x509.CertPool, error) {
 	cert, err := tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
 	if err != nil {
-		return nil, fmt.Errorf("load server cert=%s key=%s failed: %w", cfg.CertFile, cfg.KeyFile, err)
+		return nil, nil, fmt.Errorf("load %s cert=%s key=%s failed: %w", role, cfg.CertFile, cfg.KeyFile, err)
 	}
 
 	tlsCfg := &tls.Config{
@@ -245,18 +301,29 @@ func loadTLSServerCredentials(cfg *TLSConfig) (credentials.TransportCredentials,
 		MinVersion:   tls.VersionTLS12,
 	}
 
-	if cfg.CAFile != "" {
-		caData, err := os.ReadFile(cfg.CAFile)
-		if err != nil {
-			return nil, fmt.Errorf("read CA cert %s failed: %w", cfg.CAFile, err)
-		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(caData) {
-			return nil, fmt.Errorf("failed to append CA cert from %s", cfg.CAFile)
-		}
+	if cfg.CAFile == "" {
+		return tlsCfg, nil, nil
+	}
+
+	caData, err := os.ReadFile(cfg.CAFile)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read CA cert %s failed: %w", cfg.CAFile, err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caData) {
+		return nil, nil, fmt.Errorf("failed to append CA cert from %s", cfg.CAFile)
+	}
+	return tlsCfg, pool, nil
+}
+
+func loadTLSServerCredentials(cfg *TLSConfig) (credentials.TransportCredentials, error) {
+	tlsCfg, pool, err := buildBaseTLSConfig(cfg, "server")
+	if err != nil {
+		return nil, err
+	}
+	if pool != nil {
 		tlsCfg.ClientCAs = pool
 		tlsCfg.ClientAuth = tls.RequireAndVerifyClientCert
 	}
-
 	return credentials.NewTLS(tlsCfg), nil
 }

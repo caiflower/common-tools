@@ -123,39 +123,79 @@ func (m *heartbeatStreamManager) sendHeartbeat(nodeName string, term int32) bool
 	}
 }
 
+func (m *heartbeatStreamManager) loadGenerationEntry(nodeName string, gen int64) (*streamEntry, bool) {
+	v, ok := m.streams.Load(nodeName)
+	if !ok {
+		return nil, false
+	}
+	entry := v.(*streamEntry)
+	if entry.generation != gen {
+		return nil, false
+	}
+	return entry, true
+}
+
+func waitWithBackoff(ctx context.Context, backoff *time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(*backoff):
+		*backoff = min(*backoff*2, 30*time.Second)
+		return true
+	}
+}
+
+func (m *heartbeatStreamManager) handleHeartbeatResponse(node *Node, entry *streamEntry, resp *proto.HeartbeatResponse) {
+	c := m.cluster
+	if resp.Success {
+		node.updateHeartbeat()
+	} else if resp.LeaderNodeName != "" && resp.LeaderNodeName != c.GetLeaderName() {
+		node.resetHeartbeatOnLeaderChange()
+		previousLeader := c.GetLeaderName()
+		if c.adoptLeaderFromHeartbeat(resp) {
+			c.logger.Warn("[cluster] heartbeat conflict resolved: local leader %s stepped down for %s (term %d)",
+				previousLeader, resp.LeaderNodeName, resp.Term)
+		} else {
+			c.logger.Debug("[cluster] heartbeat from %s, leader changed: %s -> %s",
+				node.name, previousLeader, resp.LeaderNodeName)
+		}
+	} else {
+		node.updateHeartbeatFailed()
+	}
+
+	entry.sendLock.Lock()
+	if entry.ackCh != nil {
+		select {
+		case entry.ackCh <- resp:
+		default:
+		}
+	}
+	entry.sendLock.Unlock()
+}
+
 func (m *heartbeatStreamManager) runStream(ctx context.Context, gen int64, node *Node) {
 	c := m.cluster
 	backoff := time.Second
 
 	for {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return
-		default:
 		}
 
 		stream, err := node.heartbeatStream(ctx)
 		if err != nil {
 			c.logger.Warn("[cluster] heartbeat stream to %s open failed: %v", node.name, err)
 			c.markNodeUnavailable(node.name)
-
-			select {
-			case <-ctx.Done():
+			if !waitWithBackoff(ctx, &backoff) {
 				return
-			case <-time.After(backoff):
 			}
-			backoff = min(backoff*2, 30*time.Second)
 			continue
 		}
 
 		backoff = time.Second
 
-		v, ok := m.streams.Load(node.name)
+		entry, ok := m.loadGenerationEntry(node.name, gen)
 		if !ok {
-			return
-		}
-		entry := v.(*streamEntry)
-		if entry.generation != gen {
 			return
 		}
 		entry.sendLock.Lock()
@@ -173,45 +213,19 @@ func (m *heartbeatStreamManager) runStream(ctx context.Context, gen int64, node 
 				c.markNodeUnavailable(node.name)
 				break
 			}
-
-			if resp.Success {
-				node.updateHeartbeat()
-			} else if resp.LeaderNodeName != "" && resp.LeaderNodeName != c.GetLeaderName() {
-				node.resetHeartbeatOnLeaderChange()
-				previousLeader := c.GetLeaderName()
-				if c.adoptLeaderFromHeartbeat(resp) {
-					c.logger.Warn("[cluster] heartbeat conflict resolved: local leader %s stepped down for %s (term %d)",
-						previousLeader, resp.LeaderNodeName, resp.Term)
-				} else {
-					c.logger.Debug("[cluster] heartbeat from %s, leader changed: %s -> %s",
-						node.name, previousLeader, resp.LeaderNodeName)
-				}
-			} else {
-				node.updateHeartbeatFailed()
-			}
-			entry.sendLock.Lock()
-			if entry.ackCh != nil {
-				select {
-				case entry.ackCh <- resp:
-				default:
-				}
-			}
-			entry.sendLock.Unlock()
+			m.handleHeartbeatResponse(node, entry, resp)
 		}
 
-		if v, ok := m.streams.Load(node.name); !ok || v.(*streamEntry).generation != gen {
-			break
+		if _, ok := m.loadGenerationEntry(node.name, gen); !ok {
+			return
 		}
 		entry.sendLock.Lock()
 		entry.stream = nil
 		entry.sendLock.Unlock()
 
-		select {
-		case <-ctx.Done():
+		if !waitWithBackoff(ctx, &backoff) {
 			return
-		case <-time.After(backoff):
 		}
-		backoff = min(backoff*2, 30*time.Second)
 	}
 }
 
@@ -235,12 +249,7 @@ func (c *Cluster) adoptLeaderFromHeartbeat(resp *proto.HeartbeatResponse) bool {
 		return false
 	}
 
-	var leaderNode *Node
-	if v, ok := c.aliveNodes.Load(resp.LeaderNodeName); ok {
-		leaderNode = v.(*Node)
-	} else if v, ok := c.allNode.Load(resp.LeaderNodeName); ok {
-		leaderNode = v.(*Node)
-	}
+	leaderNode, _ := c.findNode(resp.LeaderNodeName)
 	if leaderNode == nil {
 		return false
 	}

@@ -18,19 +18,19 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"runtime/debug"
 	"sync"
 	"time"
 
+	golocalv1 "github.com/caiflower/common-tools/pkg/golocal/v1"
 	"github.com/caiflower/common-tools/pkg/logger"
+	"github.com/caiflower/common-tools/pkg/safego"
 	"github.com/caiflower/common-tools/pkg/tools"
 )
 
-const (
-	remoteCall        = "cluster:func_call:"
-	defaultTimeout    = 3 * time.Second
-	cacheTTLExtension = 5 * time.Second
-)
+const defaultTimeout = 3 * time.Second
 
 var ErrResultNotReady = fmt.Errorf("remote call result not ready")
 
@@ -50,7 +50,6 @@ type FuncSpec struct {
 	timer                 *time.Timer
 	finished              bool
 	ignoreClusterNotReady bool
-	onFinish              func()
 }
 
 // NewFuncSpec 同步调用，timeout是同步超时时间
@@ -111,9 +110,6 @@ func (fs *FuncSpec) setResult(result interface{}, err error) {
 	fs.result = result
 	fs.err = err
 	fs.finished = true
-	if fs.onFinish != nil {
-		fs.onFinish()
-	}
 	if fs.cancel != nil {
 		fs.cancel()
 	}
@@ -175,4 +171,88 @@ func CallFuncAs[T any](c ICluster, fc *FuncSpec) (T, error) {
 		return zero, nil
 	}
 	return GetResultAs[T](fc)
+}
+
+func (c *Cluster) RegisterFunc(funcName string, fn func(data interface{}) (interface{}, error)) {
+	c.localFuncsLock.Lock()
+	defer c.localFuncsLock.Unlock()
+	c.localFuncs[funcName] = fn
+}
+
+// Deprecated: Use cluster.CallFuncAs[T] instead to avoid deserialization failures with remote calls.
+func (c *Cluster) CallFunc(f *FuncSpec) (interface{}, error) {
+	if !c.IsReady() && !f.ignoreClusterNotReady {
+		return nil, errors.New("cluster is not ready")
+	}
+
+	f.startTimer()
+
+	if c.GetMyNode().name == f.nodeName {
+		c.logger.Trace("[%s] call local func '%s'", f.uuid, f.funcName)
+		safego.Go(func() {
+			c.callLocalFunc(f)
+		})
+	} else {
+		c.logger.Trace("[%s] call remote func '%s' on node '%s'", f.uuid, f.funcName, f.nodeName)
+		c.callRemoteFunc(f)
+	}
+
+	f.wait()
+	return f.result, f.err
+}
+
+func (c *Cluster) callLocalFunc(f *FuncSpec) {
+	golocalv1.PutTraceID(f.traceID)
+	defer golocalv1.Clean()
+
+	c.localFuncsLock.RLock()
+	fc := c.localFuncs[f.funcName]
+	c.localFuncsLock.RUnlock()
+	if fc == nil {
+		err := fmt.Errorf("not such function '%s' in the cluster", f.funcName)
+		c.logger.Error("[cluster] [remote call] %s failed: function '%s' not found", f.uuid, f.funcName)
+		f.setResult(nil, err)
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			c.logger.Error("[cluster] [remote call] runtime panic: %v\n%s", r, string(debug.Stack()))
+			f.setResult(nil, fmt.Errorf("%s", r))
+		}
+	}()
+	f.setResult(fc(f.param))
+}
+
+func (c *Cluster) callRemoteFunc(f *FuncSpec) {
+	val, ok := c.aliveNodes.Load(f.nodeName)
+	if !ok {
+		f.setResult(nil, fmt.Errorf("node %s does not exist or is unreachable", f.nodeName))
+		return
+	}
+
+	node := val.(*Node)
+	req, err := newRemoteCallRequest(f)
+	if err != nil {
+		f.setResult(nil, fmt.Errorf("remote call failed. %w", err))
+		c.logger.Error("[cluster] [remote call] %s failed: %s, cause: %v", f.uuid, f.funcName, err)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.getCtx(), f.timeout)
+	defer cancel()
+
+	resp, err := node.remoteCall(ctx, req)
+	if err != nil {
+		f.setResult(nil, fmt.Errorf("remote call failed. %w", err))
+		c.logger.Error("[cluster] [remote call] %s failed: %s, cause: %v", f.uuid, f.funcName, err)
+		c.markNodeUnavailable(f.nodeName)
+		return
+	}
+
+	result, _ := newRemoteCallResult(resp)
+	var respErr error
+	if resp.Err != "" {
+		respErr = errors.New(resp.Err)
+	}
+	f.setResult(result, respErr)
 }

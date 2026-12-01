@@ -18,10 +18,7 @@ package cluster
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"fmt"
-	"os"
 	"time"
 
 	"github.com/caiflower/common-tools/cluster/proto"
@@ -31,6 +28,52 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
 )
+
+type nodeConnProxy struct {
+	node *Node
+}
+
+func (p *nodeConnProxy) currentConn() (grpc.ClientConnInterface, error) {
+	conn := p.node.getGRPCConn()
+	if conn == nil {
+		return nil, fmt.Errorf("node '%s' is unreachable", p.node.name)
+	}
+	return conn, nil
+}
+
+func (p *nodeConnProxy) Invoke(ctx context.Context, method string, args, reply interface{}, opts ...grpc.CallOption) error {
+	conn, err := p.currentConn()
+	if err != nil {
+		return err
+	}
+	return conn.Invoke(ctx, method, args, reply, opts...)
+}
+
+func (p *nodeConnProxy) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+	conn, err := p.currentConn()
+	if err != nil {
+		return nil, err
+	}
+	return conn.NewStream(ctx, desc, method, opts...)
+}
+
+func (c *Cluster) GetGRPCClient(nodeName string) (grpc.ClientConnInterface, error) {
+	if nodeName == c.GetMyName() {
+		return nil, fmt.Errorf("cannot get gRPC client for self node '%s', use local call instead", nodeName)
+	}
+
+	val, ok := c.aliveNodes.Load(nodeName)
+	if !ok {
+		return nil, fmt.Errorf("node '%s' does not exist in the cluster", nodeName)
+	}
+
+	node := val.(*Node)
+	if node.getGRPCConn() == nil {
+		return nil, fmt.Errorf("node '%s' is unreachable", nodeName)
+	}
+
+	return &nodeConnProxy{node: node}, nil
+}
 
 type grpcNodeClient struct {
 	conn   *grpc.ClientConn
@@ -42,8 +85,7 @@ func (g *grpcNodeClient) ClientConn() grpc.ClientConnInterface {
 }
 
 func newGrpcNodeClient(ctx context.Context, address string, tlsCfg *TLSConfig, traceIDKey string, unaryInterceptors []grpc.UnaryClientInterceptor, streamInterceptors []grpc.StreamClientInterceptor) (*grpcNodeClient, error) {
-	var opts []grpc.DialOption
-	opts = append(opts,
+	opts := []grpc.DialOption{
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{
 			Time:                30 * time.Second,
 			Timeout:             5 * time.Second,
@@ -51,7 +93,7 @@ func newGrpcNodeClient(ctx context.Context, address string, tlsCfg *TLSConfig, t
 		}),
 		grpc.WithChainUnaryInterceptor(append([]grpc.UnaryClientInterceptor{traceIdUnaryClientInterceptor(traceIDKey)}, unaryInterceptors...)...),
 		grpc.WithChainStreamInterceptor(append([]grpc.StreamClientInterceptor{traceIdStreamClientInterceptor(traceIDKey)}, streamInterceptors...)...),
-	)
+	}
 
 	if tlsCfg != nil && tlsCfg.Enabled {
 		creds, err := loadTLSClientCredentials(tlsCfg)
@@ -71,8 +113,7 @@ func newGrpcNodeClient(ctx context.Context, address string, tlsCfg *TLSConfig, t
 	client := proto.NewClusterServiceClient(conn)
 	pingTimeout := 2 * time.Second
 	if deadline, ok := ctx.Deadline(); ok {
-		remaining := time.Until(deadline)
-		if remaining < pingTimeout {
+		if remaining := time.Until(deadline); remaining < pingTimeout {
 			pingTimeout = remaining
 		}
 	}
@@ -90,28 +131,13 @@ func newGrpcNodeClient(ctx context.Context, address string, tlsCfg *TLSConfig, t
 }
 
 func loadTLSClientCredentials(cfg *TLSConfig) (credentials.TransportCredentials, error) {
-	cert, err := tls.LoadX509KeyPair(cfg.CertFile, cfg.KeyFile)
+	tlsCfg, pool, err := buildBaseTLSConfig(cfg, "client")
 	if err != nil {
-		return nil, fmt.Errorf("load client cert=%s key=%s failed: %w", cfg.CertFile, cfg.KeyFile, err)
+		return nil, err
 	}
-
-	tlsCfg := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS12,
-	}
-
-	if cfg.CAFile != "" {
-		caData, err := os.ReadFile(cfg.CAFile)
-		if err != nil {
-			return nil, fmt.Errorf("read CA cert %s failed: %w", cfg.CAFile, err)
-		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(caData) {
-			return nil, fmt.Errorf("failed to append CA cert from %s", cfg.CAFile)
-		}
+	if pool != nil {
 		tlsCfg.RootCAs = pool
 	}
-
 	return credentials.NewTLS(tlsCfg), nil
 }
 
