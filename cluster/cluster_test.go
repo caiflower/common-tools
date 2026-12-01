@@ -18,7 +18,7 @@ package cluster
 
 import (
 	"fmt"
-	"math/rand"
+	"net"
 	"testing"
 	"time"
 
@@ -28,16 +28,32 @@ import (
 	"github.com/caiflower/common-tools/pkg/logger"
 )
 
+// freeTCPPorts returns n distinct loopback ports that are free right now.
+func freeTCPPorts(n int) []int {
+	listeners := make([]net.Listener, 0, n)
+	ports := make([]int, 0, n)
+	for i := 0; i < n; i++ {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			panic(err)
+		}
+		listeners = append(listeners, l)
+		ports = append(ports, l.Addr().(*net.TCPAddr).Port)
+	}
+	for _, l := range listeners {
+		_ = l.Close()
+	}
+	return ports
+}
+
 func common() (cluster1, cluster2, cluster3 *Cluster) {
 	var err error
 	c1 := Config{}
 	c2 := Config{}
 	c3 := Config{}
 
-	rand.Seed(time.Now().UnixNano())
-	port1 := rand.Intn(10000) + 8000
-	port2 := rand.Intn(10000) + 8000
-	port3 := rand.Intn(10000) + 8000
+	ports := freeTCPPorts(3)
+	port1, port2, port3 := ports[0], ports[1], ports[2]
 	c1.Nodes = append(c1.Nodes,
 		&struct {
 			Name  string
@@ -394,6 +410,9 @@ func waitAllForReady(t *testing.T, cluster1, cluster2, cluster3 *Cluster) {
 		time.Sleep(100 * time.Millisecond)
 	}
 
+	for i, c := range []*Cluster{cluster1, cluster2, cluster3} {
+		t.Logf("cluster%d ready=%v leader=%q term=%d alive=%d all=%d", i+1, c.IsReady(), c.GetLeaderName(), c.GetMyTerm(), c.GetAliveNodeCount(), c.GetAllNodeCount())
+	}
 	assert.Equal(t, true, cluster1.IsReady() && cluster2.IsReady() && cluster3.IsReady())
 	assert.Equal(t, true, cluster1.GetLeaderName() == cluster2.GetLeaderName())
 	assert.Equal(t, true, cluster1.GetLeaderName() == cluster3.GetLeaderName())

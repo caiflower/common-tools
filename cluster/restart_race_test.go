@@ -20,7 +20,7 @@ func TestClusterRestartNoDataRace(t *testing.T) {
 		IP    string
 		Port  int
 		Local bool
-	}{Name: "restart-node", IP: "127.0.0.1", Port: 18931, Local: true})
+	}{Name: "restart-node", IP: "127.0.0.1", Port: freeTCPPorts(1)[0], Local: true})
 
 	c, err := NewClusterWithArgs(cfg, WithLogger(logger.NewLogger(&logger.Config{Level: "FATAL"})))
 	require.NoError(t, err)
