@@ -81,6 +81,7 @@ func (s *clusterServiceServer) AskVote(ctx context.Context, req *proto.AskVoteRe
 	} else {
 		resp.Success = false
 	}
+	c.advanceTerm(int64(req.Term))
 	c.logger.Info("[cluster] AskVote term=%d from %s, voted for %s, success=%v", req.Term, req.NodeName, resp.VoteNodeName, resp.Success)
 
 	return resp, nil
@@ -105,6 +106,9 @@ func (s *clusterServiceServer) BroadcastLeader(ctx context.Context, req *proto.B
 		} else if v, ok := c.allNode.Load(req.LeaderNodeName); ok {
 			leaderNode = v.(*Node)
 			c.triggerReconnect()
+		} else {
+			c.advanceTerm(int64(req.Term))
+			c.requestReloadNodes()
 		}
 		if leaderNode != nil {
 			resp.Success = true

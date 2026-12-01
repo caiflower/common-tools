@@ -1,0 +1,92 @@
+package cluster
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/caiflower/common-tools/cluster/proto"
+	"github.com/caiflower/common-tools/pkg/logger"
+	"github.com/stretchr/testify/assert"
+)
+
+func newTermTestCluster(t *testing.T) *Cluster {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	local := newNode("127.0.0.1:9000", "node-0", 1)
+	c := &Cluster{
+		config:     &Config{Timeout: time.Second},
+		curNode:    local,
+		allNode:    &sync.Map{},
+		aliveNodes: &sync.Map{},
+		votesMap:   make(map[int]string),
+		votesLock:  &sync.Mutex{},
+		ctx:        ctx,
+		cancelFunc: cancel,
+		logger:     logger.NewLogger(&logger.Config{Level: "FATAL"}),
+	}
+	c.allNode.Store(local.name, local)
+	c.aliveNodes.Store(local.name, local)
+	return c
+}
+
+func TestAdvanceTermIsMonotonic(t *testing.T) {
+	c := newTermTestCluster(t)
+	c.term.Store(10)
+
+	c.advanceTerm(5)
+	assert.Equal(t, 10, c.GetMyTerm(), "must never move backwards")
+
+	c.advanceTerm(10)
+	assert.Equal(t, 10, c.GetMyTerm())
+
+	c.advanceTerm(42)
+	assert.Equal(t, 42, c.GetMyTerm())
+
+	var wg sync.WaitGroup
+	for i := 1; i <= 200; i++ {
+		wg.Add(1)
+		go func(term int64) {
+			defer wg.Done()
+			c.advanceTerm(term)
+		}(int64(i * 10))
+	}
+	wg.Wait()
+	assert.Equal(t, 2000, c.GetMyTerm(), "concurrent advances must settle on the max")
+}
+
+// TestAskVoteAdoptsHigherTerm: a lagging node must adopt the term of a higher-term AskVote.
+func TestAskVoteAdoptsHigherTerm(t *testing.T) {
+	c := newTermTestCluster(t)
+	c.term.Store(3)
+	s := newClusterServiceServer(c)
+
+	resp, err := s.AskVote(context.Background(), &proto.AskVoteRequest{NodeName: "node-1", Term: 100})
+	assert.NoError(t, err)
+	assert.True(t, resp.Success)
+	assert.Equal(t, "node-1", resp.VoteNodeName)
+	assert.Equal(t, 100, c.GetMyTerm(), "local term must catch up to the requester's term")
+
+	_, err = s.AskVote(context.Background(), &proto.AskVoteRequest{NodeName: "node-1", Term: 50})
+	assert.NoError(t, err)
+	assert.Equal(t, 100, c.GetMyTerm())
+}
+
+// TestBroadcastLeaderUnknownLeaderAdvancesTerm: an unknown leader is rejected but the term still advances.
+func TestBroadcastLeaderUnknownLeaderAdvancesTerm(t *testing.T) {
+	c := newTermTestCluster(t)
+	c.term.Store(3)
+	s := newClusterServiceServer(c)
+
+	resp, err := s.BroadcastLeader(context.Background(), &proto.BroadcastLeaderRequest{
+		NodeName:       "node-1",
+		LeaderNodeName: "node-1",
+		Term:           100,
+	})
+	assert.NoError(t, err)
+	assert.False(t, resp.Success, "unknown leader must not be accepted")
+	assert.Equal(t, 100, c.GetMyTerm())
+	assert.Nil(t, c.GetLeaderNode())
+}

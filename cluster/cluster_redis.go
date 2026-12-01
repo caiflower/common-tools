@@ -64,7 +64,7 @@ return 0
 const redisOpRemoveMissingNode = "removeMissingNode"
 
 func (c *Cluster) redisClusterStartUp() {
-	if err := c.initRedisScriptManager(c.ctx); err != nil {
+	if err := c.initRedisScriptManager(c.getCtx()); err != nil {
 		c.logger.Error("[cluster-redis] init script manager failed: %v", err)
 		return
 	}
@@ -97,7 +97,7 @@ func (c *Cluster) redisRegisterNode() {
 	job := crontab.NewRegularJob("redisNodeHeartbeat", fn, crontab.WithInterval(c.config.RedisDiscovery.NodeHeartbeatPeriod), crontab.WithImmediately())
 	job.Run()
 
-	<-c.ctx.Done()
+	<-c.getCtx().Done()
 	c.logger.Info("[cluster-redis] node heartbeat stopped")
 	job.Stop()
 
@@ -125,11 +125,11 @@ func (c *Cluster) doRegisterNode(key string) error {
 	}
 
 	// Use SET with TTL for registration and renewal
-	if err := c.Redis.Cmd().Set(c.ctx, key, string(data), c.config.RedisDiscovery.NodeRegisterTTL).Err(); err != nil {
+	if err := c.Redis.Cmd().Set(c.getCtx(), key, string(data), c.config.RedisDiscovery.NodeRegisterTTL).Err(); err != nil {
 		return fmt.Errorf("set node info failed: %w", err)
 	}
 
-	if err := c.Redis.Cmd().SAdd(c.ctx, c.redisKeyNodes(), nodeInfo.Name).Err(); err != nil {
+	if err := c.Redis.Cmd().SAdd(c.getCtx(), c.redisKeyNodes(), nodeInfo.Name).Err(); err != nil {
 		return fmt.Errorf("add node index failed: %w", err)
 	}
 
@@ -148,7 +148,7 @@ func (c *Cluster) redisSyncNodes() {
 	job := crontab.NewRegularJob("redisSyncNodes", fn, crontab.WithInterval(c.config.RedisDiscovery.NodeSyncInterval), crontab.WithImmediately())
 	job.Run()
 
-	<-c.ctx.Done()
+	<-c.getCtx().Done()
 	c.logger.Info("[cluster-redis] node sync stopped")
 	job.Stop()
 }
@@ -156,7 +156,7 @@ func (c *Cluster) redisSyncNodes() {
 // doSyncNodes 执行节点同步
 func (c *Cluster) doSyncNodes() error {
 	indexKey := c.redisKeyNodes()
-	nodeNames, err := c.Redis.Cmd().SMembers(c.ctx, indexKey).Result()
+	nodeNames, err := c.Redis.Cmd().SMembers(c.getCtx(), indexKey).Result()
 	if err != nil {
 		return fmt.Errorf("get node index failed: %w", err)
 	}
@@ -164,10 +164,10 @@ func (c *Cluster) doSyncNodes() error {
 	newNodes := make(map[string]*Node)
 	for _, nodeName := range nodeNames {
 		key := c.redisKeyNode(nodeName)
-		data, err := c.Redis.Cmd().Get(c.ctx, key).Result()
+		data, err := c.Redis.Cmd().Get(c.getCtx(), key).Result()
 		if err != nil {
 			if errors.Is(err, redis.Nil) {
-				if _, removeErr := c.redisRemoveMissingNode(c.ctx, indexKey, key, nodeName); removeErr != nil {
+				if _, removeErr := c.redisRemoveMissingNode(c.getCtx(), indexKey, key, nodeName); removeErr != nil {
 					c.logger.Warn("[cluster-redis] remove missing node from index failed, node=%s: %v", nodeName, removeErr)
 				}
 				continue
@@ -248,7 +248,7 @@ func (c *Cluster) redisFighting() {
 func (c *Cluster) redisFightingWithRetry(key string, retryCount int) error {
 	const maxRetries = 3
 
-	ok, err := c.Redis.Cmd().SetNX(c.ctx, key, c.GetMyName(), c.config.RedisDiscovery.ElectionPeriod).Result()
+	ok, err := c.Redis.Cmd().SetNX(c.getCtx(), key, c.GetMyName(), c.config.RedisDiscovery.ElectionPeriod).Result()
 	if err != nil {
 		if retryCount < maxRetries {
 			backoff := time.Duration(retryCount+1) * time.Second
@@ -268,7 +268,7 @@ func (c *Cluster) redisSyncLeader() {
 	key := c.redisKeyElection()
 
 	fn := func() {
-		leaderName, err := c.Redis.Cmd().Get(c.ctx, key).Result()
+		leaderName, err := c.Redis.Cmd().Get(c.getCtx(), key).Result()
 		if err != nil {
 			if errors.Is(err, redis.Nil) {
 				c.releaseLeader()
@@ -305,7 +305,7 @@ func (c *Cluster) redisSyncLeader() {
 	job := crontab.NewRegularJob("redisSyncLeader", fn, crontab.WithInterval(c.config.RedisDiscovery.SyncLeaderInterval), crontab.WithImmediately())
 	job.Run()
 
-	<-c.ctx.Done()
+	<-c.getCtx().Done()
 	c.logger.Info("[cluster-redis] leader sync stopped")
 	job.Stop()
 }
@@ -319,7 +319,7 @@ func (c *Cluster) redisWatchDog() {
 	defer atomic.StoreUint32(&c.redisWatchDogState, 0)
 
 	key := c.redisKeyElection()
-	ctx, cancel := context.WithCancel(c.ctx)
+	ctx, cancel := context.WithCancel(c.getCtx())
 	defer cancel() // 确保退出时取消 context
 
 	fn := func() {

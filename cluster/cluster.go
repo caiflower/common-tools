@@ -24,6 +24,7 @@ import (
 	"net"
 	"os"
 	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -147,6 +148,7 @@ type Cluster struct {
 	allNode                  *sync.Map      // 所有的节点
 	aliveNodes               *sync.Map      // 所有存活的节点
 	term                     atomic.Int64   // 当前任期
+	lastReloadRequest        atomic.Int64   // last passive reload time (UnixNano)
 	sate                     uint32         // 集群状态
 	grpcServer               *grpc.Server   // gRPC 服务端
 	logger                   logger.ILog    // 日志框架
@@ -164,6 +166,7 @@ type Cluster struct {
 	redisScriptManager       *redisv2.ScriptManager
 	ctx                      context.Context
 	cancelFunc               context.CancelFunc
+	ctxLock                  sync.RWMutex // guards ctx / cancelFunc
 	events                   chan *event
 	eventMu                  sync.RWMutex
 	eventsClosed             bool
@@ -326,16 +329,14 @@ func (c *Cluster) Start() error {
 	atomic.StoreUint32(&c.sate, follower)
 
 	ctx, cancelFunc := context.WithCancel(context.Background())
-	c.cancelFunc = cancelFunc
-	c.ctx = ctx
+	c.setLifecycle(ctx, cancelFunc)
 
 	if c.config.Mode != modeSingle {
 		// 开启服务监听端口
 		if err := c.listen(); err != nil {
 			c.logger.Error("[cluster] start failed: %v", err)
 			cancelFunc()
-			c.ctx = nil
-			c.cancelFunc = nil
+			c.setLifecycle(nil, nil)
 			atomic.StoreUint32(&c.sate, _init)
 			return fmt.Errorf("start cluster failed: %w", err)
 		}
@@ -346,7 +347,7 @@ func (c *Cluster) Start() error {
 	// HPA 支持：启动时通过 headless service DNS 重新加载节点，并启动后台轮询
 	if c.enableReplicasDiscovery() {
 		c.reloadAllNodes(nil)
-		go c.watchReplicas()
+		go c.watchReplicas(ctx)
 
 		for _, v := range c.GetAliveNodeNames() {
 			if v != c.GetMyName() {
@@ -357,7 +358,13 @@ func (c *Cluster) Start() error {
 		}
 	}
 
-	c.events = make(chan *event, 100)
+	events := make(chan *event, 100)
+	closeSuccess := make(chan bool)
+	c.eventMu.Lock()
+	c.events = events
+	c.eventsClosed = false
+	c.eventMu.Unlock()
+	c.closeSuccess = closeSuccess
 
 	switch c.config.Mode {
 	case modeSingle:
@@ -375,18 +382,49 @@ func (c *Cluster) Start() error {
 	default:
 		c.heartbeatStreams.Store(newHeartbeatStreamManager(c))
 		go c.fighting()
-		go c.heartbeat()
+		go c.heartbeat(ctx)
 	}
 
 	// 开始消费事件
-	go c.consumeEvent()
+	go c.consumeEvent(events, closeSuccess)
 
-	c.closeSuccess = make(chan bool)
 	c.createEvent(eventNameStartUp, "")
 
 	c.logger.Info("[cluster] startup success")
 
 	return nil
+}
+
+// setLifecycle sets the ctx and cancelFunc of the current run.
+func (c *Cluster) setLifecycle(ctx context.Context, cancel context.CancelFunc) {
+	c.ctxLock.Lock()
+	c.ctx = ctx
+	c.cancelFunc = cancel
+	c.ctxLock.Unlock()
+}
+
+// getCtx returns the current run's ctx, or context.Background() if not started.
+func (c *Cluster) getCtx() context.Context {
+	c.ctxLock.RLock()
+	ctx := c.ctx
+	c.ctxLock.RUnlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+// setStateUnlessClosed moves the state to s unless the cluster is closed.
+func (c *Cluster) setStateUnlessClosed(s uint32) bool {
+	for {
+		cur := atomic.LoadUint32(&c.sate)
+		if cur == closed {
+			return false
+		}
+		if atomic.CompareAndSwapUint32(&c.sate, cur, s) {
+			return true
+		}
+	}
 }
 
 func (c *Cluster) Close() {
@@ -405,8 +443,11 @@ func (c *Cluster) Close() {
 
 	c.releaseLeader()
 
-	if c.cancelFunc != nil {
-		c.cancelFunc()
+	c.ctxLock.RLock()
+	cancel := c.cancelFunc
+	c.ctxLock.RUnlock()
+	if cancel != nil {
+		cancel()
 	}
 	c.curNode.clean()
 
@@ -428,13 +469,15 @@ func (c *Cluster) Close() {
 		c.grpcServer.Stop()
 	}
 
-	if c.events != nil {
-		c.eventMu.Lock()
+	sentClose := false
+	c.eventMu.Lock()
+	if c.events != nil && !c.eventsClosed {
 		c.events <- &event{eventNameClose, atomic.LoadUint32(&c.sate), c.GetMyName(), ""}
 		c.eventsClosed = true
 		close(c.events)
-		c.eventMu.Unlock()
+		sentClose = true
 	}
+	c.eventMu.Unlock()
 
 	c.jobTrackers.Range(func(key, value interface{}) bool {
 		closer, ok := value.(global.Resource)
@@ -444,7 +487,7 @@ func (c *Cluster) Close() {
 		return true
 	})
 
-	if c.closeSuccess != nil {
+	if sentClose && c.closeSuccess != nil {
 		<-c.closeSuccess
 	}
 	c.logger.Info("[cluster] closed")
@@ -796,7 +839,7 @@ func (c *Cluster) reconnect() {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(c.getCtx(), 5*time.Second)
 	defer cancel()
 
 	resultCh := make(chan connectResult, len(pending))
@@ -821,7 +864,7 @@ func (c *Cluster) reconnect() {
 		case <-ctx.Done():
 			c.logger.Trace("[cluster] reconnect timeout, draining pending connections")
 			go func() {
-				drainCtx, drainCancel := context.WithTimeout(c.ctx, 10*time.Second)
+				drainCtx, drainCancel := context.WithTimeout(c.getCtx(), 10*time.Second)
 				defer drainCancel()
 				for {
 					select {
@@ -1084,7 +1127,7 @@ func (c *Cluster) fightingWithRetry(retryCount int) {
 	}
 }
 
-func (c *Cluster) heartbeat() {
+func (c *Cluster) heartbeat(ctx context.Context) {
 	defer e.OnError("cluster heartbeat")
 
 	leaderHeartbeatInterval := c.config.Timeout / 3
@@ -1098,7 +1141,7 @@ func (c *Cluster) heartbeat() {
 
 	for {
 		select {
-		case <-c.ctx.Done():
+		case <-ctx.Done():
 			if m := c.heartbeatStreams.Load(); m != nil {
 				m.stopAll()
 			}
@@ -1197,7 +1240,7 @@ func broadcastToNodes[T any](c *Cluster, timeout time.Duration, sendFn func(ctx 
 
 	for _, t := range targets {
 		go func(n *Node) {
-			ctx, cancel := context.WithTimeout(c.ctx, timeout)
+			ctx, cancel := context.WithTimeout(c.getCtx(), timeout)
 			defer cancel()
 
 			respMsg, ok := sendFn(ctx, n)
@@ -1212,7 +1255,7 @@ func broadcastToNodes[T any](c *Cluster, timeout time.Duration, sendFn func(ctx 
 	}
 
 	msgResponseList := make([]*T, 0, len(targets))
-	withTimeout, cancel := context.WithTimeout(c.ctx, timeout)
+	withTimeout, cancel := context.WithTimeout(c.getCtx(), timeout)
 	defer cancel()
 
 	for {
@@ -1286,6 +1329,15 @@ func (c *Cluster) signLeader(node *Node, term int) bool {
 		return false
 	}
 
+	newState := follower
+	if node.name == c.GetMyName() {
+		newState = leader
+	}
+	if !c.setStateUnlessClosed(newState) {
+		c.leaderLock.Unlock()
+		return false
+	}
+
 	// collect events from releaseLeaderNoLock without sending them under the lock
 	if c.leaderNode != nil {
 		c.lostLeaderTime = time.Now()
@@ -1297,11 +1349,9 @@ func (c *Cluster) signLeader(node *Node, term int) bool {
 		c.leaderNode = nil
 	}
 
-	if node.name == c.GetMyName() {
-		atomic.StoreUint32(&c.sate, leader)
+	if newState == leader {
 		eventsToSend = append(eventsToSend, struct{ name, leader string }{eventNameSignMaster, node.name})
 	} else {
-		atomic.StoreUint32(&c.sate, follower)
 		c.curNode.updateHeartbeat()
 		eventsToSend = append(eventsToSend, struct{ name, leader string }{eventNameSignFollower, node.name})
 	}
@@ -1346,7 +1396,7 @@ func (c *Cluster) releaseWithNodeName(name string) {
 
 func (c *Cluster) releaseLeader() {
 	c.leaderLock.Lock()
-	atomic.StoreUint32(&c.sate, follower)
+	c.setStateUnlessClosed(follower)
 
 	var evName string
 	if c.leaderNode != nil {
@@ -1363,6 +1413,33 @@ func (c *Cluster) releaseLeader() {
 	if evName != "" {
 		c.createEvent(evName, "")
 	}
+}
+
+// advanceTerm raises the local term to term; it never lowers it.
+func (c *Cluster) advanceTerm(term int64) {
+	for {
+		cur := c.term.Load()
+		if term <= cur || c.term.CompareAndSwap(cur, term) {
+			return
+		}
+	}
+}
+
+// requestReloadNodes asynchronously reloads the membership, at most once every 5s.
+func (c *Cluster) requestReloadNodes() {
+	if c.IsClosed() || !c.enableReplicasDiscovery() {
+		return
+	}
+	const minInterval = int64(5 * time.Second)
+	now := time.Now().UnixNano()
+	last := c.lastReloadRequest.Load()
+	if now-last < minInterval || !c.lastReloadRequest.CompareAndSwap(last, now) {
+		return
+	}
+	safego.Go(func() {
+		c.logger.Info("[cluster] membership looks stale (unknown leader), reloading nodes")
+		c.reloadAllNodes(nil)
+	})
 }
 
 // getVoteNodeName 根据term获取我投票给的节点名称。每个term只能投给一个node
@@ -1401,19 +1478,19 @@ func (c *Cluster) createEvent(name, leaderName string) {
 	}
 	select {
 	case c.events <- &event{name, atomic.LoadUint32(&c.sate), c.GetMyName(), leaderName}:
-	case <-c.ctx.Done():
+	case <-c.getCtx().Done():
 	}
 }
 
-func (c *Cluster) consumeEvent() {
+func (c *Cluster) consumeEvent(events <-chan *event, closeSuccess chan bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			fmt.Printf("%s [ERROR] - Got a runtime error %s. %s\n%s", time.Now().Format("2006-01-02 15:04:05"), "consumeEvent", r, string(debug.Stack()))
-			go c.consumeEvent()
+			go c.consumeEvent(events, closeSuccess)
 		}
 	}()
 
-	for ev := range c.events {
+	for ev := range events {
 		switch ev.name {
 		case eventNameStartUp:
 			c.logger.Debug("[cluster] %s started, status=%s", ev.nodeName, getStatusName(ev.clusterStat))
@@ -1609,7 +1686,7 @@ func (c *Cluster) callRemoteFunc(f *FuncSpec) {
 			return
 		}
 
-		ctx, cancel := context.WithTimeout(c.ctx, f.timeout)
+		ctx, cancel := context.WithTimeout(c.getCtx(), f.timeout)
 		defer cancel()
 
 		resp, err := _node.remoteCall(ctx, req)
@@ -1688,13 +1765,17 @@ func (c *Cluster) discoverReplicasFromDNS() int {
 	}
 	hostsLen := discoverHosts()
 
-	c.logger.Debug("[cluster] DNS discovery result, hosts=%d, addrs=%d", hostsLen, len(addrs))
+	sortedAddrs := append([]string(nil), addrs...)
+	sort.Strings(sortedAddrs)
+	replicas := max(len(addrs), hostsLen)
+	c.logger.Info("[cluster] DNS discovery result: domain=%s, addrs=%v (count=%d), hostsEntries=%d, replicas=%d, currentReplicas=%v",
+		domain, sortedAddrs, len(addrs), hostsLen, replicas, c.currentReplicas.Load())
 
-	return max(len(addrs), hostsLen)
+	return replicas
 }
 
 // watchReplicas 后台轮询 headless service DNS，检测 HPA 引起的副本数变化并触发集群拓扑更新。
-func (c *Cluster) watchReplicas() {
+func (c *Cluster) watchReplicas(ctx context.Context) {
 	interval := c.config.ReplicasDiscovery.PollInterval
 	if interval <= 0 {
 		interval = 30 * time.Second
@@ -1702,15 +1783,18 @@ func (c *Cluster) watchReplicas() {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	c.currentReplicas.Store(c.discoverReplicasFromDNS())
+	// loadNodes owns currentReplicas; only seed it here if it is unset.
+	if c.currentReplicas.Load() == nil {
+		c.currentReplicas.Store(c.discoverReplicasFromDNS())
+	}
 
 	for {
 		select {
-		case <-c.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			replicas := c.discoverReplicasFromDNS()
-			currentReplicas := c.currentReplicas.Load().(int)
+			currentReplicas, _ := c.currentReplicas.Load().(int)
 
 			if replicas <= 0 || replicas == currentReplicas {
 				c.logger.Debug("[cluster] current replicas=%d, no change", replicas)
