@@ -39,6 +39,10 @@ type Resource interface {
 // requests before downstream resources (kafka/redis/db) are closed.
 const OrderHTTPServer = 0
 
+// OrderOTel is the close order for OpenTelemetry clients so the TracerProvider
+// shuts down after servers, workers, Kafka, DB, and Redis finish flushing spans.
+const OrderOTel = 1200
+
 // ResourceWithOrder is an optional interface that resources can implement to specify their close order.
 // Lower order values mean the resource will be closed earlier.
 // Resources implementing this interface will have their Order() method called to determine close priority.
@@ -99,7 +103,9 @@ func (rm *resourceManger) Add(resource Resource) {
 //   - HTTP servers: OrderHTTPServer, i.e. 0 (close first, stop accepting new requests / draining)
 //   - Kafka consumers: 100 (close next, to stop consuming)
 //   - Kafka producers: 200
-//   - Redis/DB clients: 1000 (close last, after consumers and servers)
+//   - Redis/DB clients: 1000 (close after consumers and servers)
+//   - OTel/telemetry clients: OrderOTel, i.e. 1200 (close after Redis/DB, before logger)
+//   - Logger: 1000000000 (close last)
 //   - Default(Add): 1
 func (rm *resourceManger) AddWithOrder(resource Resource, order int) {
 	rm.lock.Lock()

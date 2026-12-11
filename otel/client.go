@@ -70,6 +70,8 @@ func IsEnabled() bool {
 	return DefaultClient != nil && DefaultClient.config.Enabled
 }
 
+var _ global.ResourceWithOrder = (*client)(nil)
+
 type client struct {
 	config         Config
 	tracerProvider *sdktrace.TracerProvider
@@ -273,6 +275,11 @@ func (c *client) End(span trace.Span, content *Content) {
 	}
 
 	logger.Trace("otel trace: %s", span.SpanContext().TraceID())
+}
+
+// Order returns the close order for graceful shutdown.
+func (c *client) Order() int {
+	return global.OrderOTel
 }
 
 func (c *client) Close() {

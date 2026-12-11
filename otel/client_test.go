@@ -20,6 +20,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/caiflower/common-tools/global"
 	"github.com/stretchr/testify/assert"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -140,6 +141,12 @@ func TestNewTraceExporter(t *testing.T) {
 func TestClientStartDisabled(t *testing.T) {
 	c := &client{}
 	assert.Nil(t, c.Start("", "tracer", "span", trace.SpanKindServer))
+}
+
+func TestClientOrder(t *testing.T) {
+	var r global.ResourceWithOrder = &client{}
+	assert.Equal(t, global.OrderOTel, r.Order())
+	assert.Equal(t, 1200, r.Order())
 }
 
 func TestIsEnabled(t *testing.T) {
