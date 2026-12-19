@@ -48,18 +48,13 @@ func NewLRUCache[K comparable, T any](capacity int) *LRUCache[K, T] {
 }
 
 func (c *LRUCache[K, T]) Get(key K) (T, bool) {
-	c.lock.RLock()
+	c.lock.Lock()
+	defer c.lock.Unlock()
 	if v, ok := c.itemMap[key]; ok {
-		c.lock.RUnlock()
-
-		c.lock.Lock()
 		c.moveToHead(v)
-		defer c.lock.Unlock()
-		return v.item, ok
-	} else {
-		c.lock.RUnlock()
-		return c.zero, false
+		return v.item, true
 	}
+	return c.zero, false
 }
 
 func (c *LRUCache[K, T]) Put(key K, value T) {
@@ -88,14 +83,17 @@ func (c *LRUCache[K, T]) Put(key K, value T) {
 }
 
 func (c *LRUCache[K, T]) removeTail() {
-	key := c.tail.key
+	evicted := c.tail
+	key := evicted.key
 	if len(c.itemMap) == 1 {
 		c.head = nil
 		c.tail = nil
 	} else {
-		c.tail.prev.next = nil
-		c.tail = c.tail.prev
+		c.tail = evicted.prev
+		c.tail.next = nil
 	}
+	evicted.prev = nil
+	evicted.next = nil
 	delete(c.itemMap, key)
 }
 

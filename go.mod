@@ -18,7 +18,6 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/json-iterator/go v1.1.12
 	github.com/mattn/go-sqlite3 v1.14.19
-	github.com/maypok86/otter/v2 v2.4.0
 	github.com/modern-go/reflect2 v1.0.2
 	github.com/petermattis/goid v0.0.0-20260113132338-7c7de50cc741
 	github.com/prometheus/client_golang v1.12.2

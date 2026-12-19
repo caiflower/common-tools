@@ -72,3 +72,27 @@ func TestNewLRUCache(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// TestLRUCache_ConcurrentPutGetEviction verifies concurrent reads and evictions do not corrupt list state.
+func TestLRUCache_ConcurrentPutGetEviction(t *testing.T) {
+	const capacity = 16
+	c := NewLRUCache[int, int](capacity)
+
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 500 {
+				k := (id*31 + i) % 64
+				c.Put(k, k)
+				if v, ok := c.Get(k); ok {
+					assert.Equal(t, k, v)
+				}
+				assert.LessOrEqual(t, c.Size(), capacity)
+			}
+		}(g)
+	}
+	wg.Wait()
+	assert.LessOrEqual(t, c.Size(), capacity)
+}
