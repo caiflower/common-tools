@@ -113,5 +113,7 @@ func (dq *DelayQueue) TakeWithStop(stopChan <-chan struct{}) (value interface{})
 }
 
 func (dq *DelayQueue) Size() int {
+	dq.lock.Lock()
+	defer dq.lock.Unlock()
 	return dq.heap.Size()
 }

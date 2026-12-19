@@ -14,36 +14,61 @@
  * limitations under the License.
  */
 
- package cache
+package cache
 
 import (
 	"fmt"
+	"sync"
 	"testing"
-	"time"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestNewLRUCache(t *testing.T) {
-	cache := NewLRUCache[string, string](2)
-	go cache.Put("key1", "value1")
-	go cache.Put("key2", "value2")
-	go cache.Put("key3", "value3")
-	go cache.Put("key1", "value1")
-	fmt.Println(cache)
+	c := NewLRUCache[string, string](2)
+	var wg sync.WaitGroup
+	for _, kv := range [][2]string{
+		{"key1", "value1"},
+		{"key2", "value2"},
+		{"key3", "value3"},
+		{"key1", "value1"},
+	} {
+		wg.Add(1)
+		go func(k, v string) {
+			defer wg.Done()
+			c.Put(k, v)
+		}(kv[0], kv[1])
+	}
+	wg.Wait()
+	assert.LessOrEqual(t, c.Size(), 2)
 
-	cache1 := NewLRUCache[string, string](3)
-	go cache1.Put("key1", "value1")
-	go cache1.Put("key2", "value2")
-	go cache1.Put("key3", "value3")
-	go cache1.Put("key2", "value2")
-	go cache1.Put("key1", "value1")
-	go cache1.Put("key3", "value3")
-
-	time.Sleep(1 * time.Second)
+	c1 := NewLRUCache[string, string](3)
+	for _, kv := range [][2]string{
+		{"key1", "value1"},
+		{"key2", "value2"},
+		{"key3", "value3"},
+		{"key2", "value2"},
+		{"key1", "value1"},
+		{"key3", "value3"},
+	} {
+		wg.Add(1)
+		go func(k, v string) {
+			defer wg.Done()
+			c1.Put(k, v)
+		}(kv[0], kv[1])
+	}
+	wg.Wait()
+	assert.Equal(t, 3, c1.Size())
 
 	for i := 1; i <= 3; i++ {
-		go fmt.Println(cache1.Get(fmt.Sprintf("key%d", i)))
-		go fmt.Println(cache1.Size())
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			v, ok := c1.Get(fmt.Sprintf("key%d", idx))
+			assert.True(t, ok)
+			assert.Equal(t, fmt.Sprintf("value%d", idx), v)
+			assert.Equal(t, 3, c1.Size())
+		}(i)
 	}
-
-	time.Sleep(1 * time.Second)
+	wg.Wait()
 }
