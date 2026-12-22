@@ -454,12 +454,12 @@ func (h *Handler) Dispatch(ctx *app.RequestCtx) {
 
 		inputValue = make([]reflect.Value, argLen)
 		if argLen == 2 {
-			inputValue[0] = reflect.ValueOf(ctx)
+			inputValue[0] = resolveContextArgValue(ctx, targetM.GetArgs()[0])
 			arg = targetM.GetArgs()[1]
 		} else {
 			arg = targetM.GetArgs()[0]
-			if arg.ConvertibleTo(reflect.TypeOf(ctx)) {
-				inputValue[0] = reflect.ValueOf(ctx)
+			if arg == contextInterfaceType || arg.ConvertibleTo(reflect.TypeOf(ctx)) {
+				inputValue[0] = resolveContextArgValue(ctx, arg)
 				onlyCtx = true
 			}
 		}
@@ -574,12 +574,12 @@ func (h *Handler) invokeDefaultMethod(m *method.Method, reqCtx *app.RequestCtx) 
 
 		inputValue = make([]reflect.Value, argLen)
 		if argLen == 2 {
-			inputValue[0] = reflect.ValueOf(reqCtx)
+			inputValue[0] = resolveContextArgValue(reqCtx, targetM.GetArgs()[0])
 			arg = targetM.GetArgs()[1]
 		} else {
 			arg = targetM.GetArgs()[0]
-			if arg.ConvertibleTo(reflect.TypeOf(reqCtx)) {
-				inputValue[0] = reflect.ValueOf(reqCtx)
+			if arg == contextInterfaceType || arg.ConvertibleTo(reflect.TypeOf(reqCtx)) {
+				inputValue[0] = resolveContextArgValue(reqCtx, arg)
 				onlyCtx = true
 			}
 		}
@@ -621,6 +621,19 @@ func (h *Handler) invokeDefaultMethod(m *method.Method, reqCtx *app.RequestCtx) 
 	}
 }
 
+var contextInterfaceType = reflect.TypeOf((*context.Context)(nil)).Elem()
+
+func resolveContextArgValue(reqCtx *app.RequestCtx, argType reflect.Type) reflect.Value {
+	if argType == contextInterfaceType {
+		callCtx := reqCtx.GetContext()
+		if callCtx == nil {
+			callCtx = context.Background()
+		}
+		return reflect.ValueOf(callCtx)
+	}
+	return reflect.ValueOf(reqCtx)
+}
+
 func (h *Handler) invokeGrpcMethod(m *method.Method, reqCtx *app.RequestCtx) {
 	if err := h.doTargetMethod(reqCtx, m, nil); err != nil {
 		reqCtx.SetError(err)
@@ -642,7 +655,11 @@ func (h *Handler) doTargetMethod(ctx *app.RequestCtx, targetMethodDesc *method.M
 			return
 		}
 
-		data, err := grpcMethodDesc.Handler(grpcSrv, ctx, bindAndValid, nil)
+		callCtx := ctx.GetContext()
+		if callCtx == nil {
+			callCtx = context.Background()
+		}
+		data, err := grpcMethodDesc.Handler(grpcSrv, callCtx, bindAndValid, nil)
 		if err != nil {
 			var apiError e.ApiError
 			switch {
