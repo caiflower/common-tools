@@ -105,18 +105,25 @@ func (q *SafeRingQueue) BlockEnqueueContext(ctx context.Context, val interface{}
 		return err
 	}
 
-	stop := context.AfterFunc(ctx, func() {
-		q.mu.Lock()
-		q.notFull.Broadcast()
-		q.mu.Unlock()
-	})
-	defer stop()
+	var stop func() bool
+	defer func() {
+		if stop != nil {
+			stop()
+		}
+	}()
 
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for q.size == q.capacity {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if stop == nil {
+			stop = context.AfterFunc(ctx, func() {
+				q.mu.Lock()
+				q.notFull.Broadcast()
+				q.mu.Unlock()
+			})
 		}
 		q.notFull.Wait()
 	}

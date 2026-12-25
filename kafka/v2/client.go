@@ -99,12 +99,18 @@ func (c *KafkaClient) Close() {
 		for i := 1; i <= c.cfg.ConsumerWorkerNum; i++ {
 			<-c.closeChan
 		}
-
-		c.msgChan = nil
 		c.closeChan = nil
 	}
 	if c.batchMode {
 		c.waitBatchWorkers()
+	}
+	if c.monitorOffsetJob != nil {
+		c.monitorOffsetJob.Stop()
+		c.monitorOffsetJob = nil
+	}
+	if c.monitorQueueSizeJob != nil {
+		c.monitorQueueSizeJob.Stop()
+		c.monitorQueueSizeJob = nil
 	}
 	if c.commitOffsetFunc != nil {
 		c.commitOffsetsBeforeClose()
@@ -117,15 +123,7 @@ func (c *KafkaClient) Close() {
 		_ = c.consumerGroup.Close()
 		c.consumerGroup = nil
 	}
-
-	if c.monitorOffsetJob != nil {
-		c.monitorOffsetJob.Stop()
-		c.monitorOffsetJob = nil
-	}
-	if c.monitorQueueSizeJob != nil {
-		c.monitorQueueSizeJob.Stop()
-		c.monitorQueueSizeJob = nil
-	}
+	c.msgChan = nil
 
 	if c.syncProducer != nil {
 		_ = c.syncProducer.Close()
@@ -145,7 +143,7 @@ func (c *KafkaClient) waitBatchWorkers() {
 
 func (c *KafkaClient) commitOffsetsBeforeClose() {
 	logger.Info("[Kafka client close] commit offset before close, name='%s'", c.cfg.Name)
-	c.commitOffsetFunc()
+	c.commitCompletedOffsets()
 }
 
 func (c *KafkaClient) drainBatchQueues() {

@@ -3,9 +3,12 @@ package metric
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+var metricTestRunID atomic.Int64
 
 // TestSaveMetricConcurrentFirstInitDoesNotLeakLock verifies concurrent first-time path registration unlocks properly.
 func TestSaveMetricConcurrentFirstInitDoesNotLeakLock(t *testing.T) {
@@ -13,10 +16,11 @@ func TestSaveMetricConcurrentFirstInitDoesNotLeakLock(t *testing.T) {
 		rounds     = 20
 		goroutines = 32
 	)
+	runID := metricTestRunID.Add(1)
 
 	for r := 0; r < rounds; r++ {
-		racePath := fmt.Sprintf("/test/race-path-%d", r)
-		nextPath := fmt.Sprintf("/test/next-path-%d", r)
+		racePath := fmt.Sprintf("/test/run-%d-race-path-%d", runID, r)
+		nextPath := fmt.Sprintf("/test/run-%d-next-path-%d", runID, r)
 
 		start := make(chan struct{})
 		var wg sync.WaitGroup

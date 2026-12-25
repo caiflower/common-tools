@@ -25,16 +25,13 @@ func TestIocConcurrentSetBeanDoesNotDeadlock(t *testing.T) {
 	t.Cleanup(ClearBeans)
 
 	AddBean(&testDeadlockImpl{})
-	for i := 0; i < 20; i++ {
-		SetBean(fmt.Sprintf("holder-%d", i), &testDeadlockHolder{})
-	}
 
 	stop := make(chan struct{})
 	var writerWG sync.WaitGroup
 	writerWG.Add(1)
 	go func() {
 		defer writerWG.Done()
-		for i := 0; ; i++ {
+		for {
 			select {
 			case <-stop:
 				return
@@ -47,7 +44,10 @@ func TestIocConcurrentSetBeanDoesNotDeadlock(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		for i := 0; i < 50; i++ {
+		for round := 0; round < 50; round++ {
+			for i := 0; i < 10; i++ {
+				SetBeanOverwrite(fmt.Sprintf("holder-%d", i), &testDeadlockHolder{})
+			}
 			Ioc()
 		}
 		close(done)

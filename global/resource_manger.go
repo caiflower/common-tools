@@ -64,6 +64,9 @@ type packageResource struct {
 }
 
 func (p *packageResource) Name() string {
+	if p.DaemonResource != nil {
+		return p.DaemonResource.Name()
+	}
 	return "packageResource"
 }
 
@@ -155,6 +158,7 @@ func (rm *resourceManger) Signal() {
 	if !started {
 		return
 	}
+	defer rm.finishSignal()
 
 	for _, resource := range resources {
 		if err := resource.Start(); err != nil {
@@ -168,7 +172,6 @@ func (rm *resourceManger) Signal() {
 	s := <-sign
 	logger.Info("Accept signal %s. The application is shutting down...", s)
 	rm.destroy()
-	rm.finishSignal()
 }
 
 func (rm *resourceManger) beginSignal() ([]packageResource, bool) {

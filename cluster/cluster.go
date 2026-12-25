@@ -292,6 +292,16 @@ func (c *Cluster) Name() string {
 
 func (c *Cluster) Start() error {
 	c.lock.Lock()
+	for prevClose := c.closeSuccess; prevClose != nil && atomic.LoadUint32(&c.state) == closed; prevClose = c.closeSuccess {
+		select {
+		case <-prevClose:
+			c.closeSuccess = nil
+		default:
+			c.lock.Unlock()
+			<-prevClose
+			c.lock.Lock()
+		}
+	}
 	defer c.lock.Unlock()
 
 	curState := atomic.LoadUint32(&c.state)
@@ -400,6 +410,7 @@ func (c *Cluster) Close() {
 	}
 
 	var closeSuccess chan bool
+	var closedByMe bool
 	func() {
 		c.lock.Lock()
 		defer c.lock.Unlock()
@@ -407,9 +418,11 @@ func (c *Cluster) Close() {
 		if c.IsClosed() {
 			return
 		}
+		closedByMe = true
 
-		// 缩容或重启时，其他节点会通过各自的心跳/发现机制感知到拓扑变化，无需显式通知
-		c.releaseLeader()
+		// Mark closed and cancel lifecycle context before releasing leader so
+		// releaseLeader cannot block on a full events channel while holding c.lock.
+		atomic.StoreUint32(&c.state, closed)
 
 		c.ctxLock.RLock()
 		cancel := c.cancelFunc
@@ -417,9 +430,10 @@ func (c *Cluster) Close() {
 		if cancel != nil {
 			cancel()
 		}
-		c.curNode.clean()
 
-		atomic.StoreUint32(&c.state, closed)
+		// 缩容或重启时，其他节点会通过各自的心跳/发现机制感知到拓扑变化，无需显式通知
+		c.releaseLeader()
+		c.curNode.clean()
 
 		if m := c.heartbeatStreams.Load(); m != nil {
 			m.stopAll()
@@ -444,18 +458,23 @@ func (c *Cluster) Close() {
 			closeSuccess = c.closeSuccess
 		}
 		c.eventMu.Unlock()
-
-		c.jobTrackers.Range(func(key, value interface{}) bool {
-			if closer, ok := value.(global.Resource); ok {
-				closer.Close()
-			}
-			return true
-		})
 	}()
+
+	if !closedByMe {
+		return
+	}
 
 	if closeSuccess != nil {
 		<-closeSuccess
 	}
+
+	c.jobTrackers.Range(func(key, value interface{}) bool {
+		if closer, ok := value.(global.Resource); ok {
+			closer.Close()
+		}
+		return true
+	})
+
 	c.logger.Info("[cluster] closed")
 }
 

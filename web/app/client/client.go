@@ -511,7 +511,19 @@ func (c *Client) do(ctx context.Context, req *protocol.Request, resp *protocol.R
 	c.mLock.Unlock()
 
 	if hc == nil {
-		newHC, _ := cf.NewHostClient()
+		newHC, newErr := cf.NewHostClient()
+		if newErr != nil {
+			return newErr
+		}
+		stored := false
+		defer func() {
+			if !stored {
+				if closer, ok := newHC.(io.Closer); ok {
+					_ = closer.Close()
+				}
+			}
+		}()
+
 		newHC.SetDynamicConfig(&client.DynamicConfig{
 			Addr:     utils.AddMissingPort(h, isTLS),
 			ProxyURI: proxyURI,
@@ -531,6 +543,7 @@ func (c *Client) do(ctx context.Context, req *protocol.Request, resp *protocol.R
 		} else {
 			m[h] = newHC
 			hc = newHC
+			stored = true
 			if len(m) == 1 {
 				startCleaner = true
 			}

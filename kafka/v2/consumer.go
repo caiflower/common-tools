@@ -223,6 +223,7 @@ func (h *consumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSession,
 	if h.batchMode {
 		return h.consumeClaimBatch(session, claim)
 	}
+	msgChan := h.msgChan
 	enqueueCtx, cancelEnqueue := claimContext(h.ctx, session.Context())
 	defer cancelEnqueue()
 	for {
@@ -240,7 +241,7 @@ func (h *consumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSession,
 			case <-enqueueCtx.Done():
 				logger.Info("[ConsumeClaim] consumer is closed. [key:%s]", key)
 				return nil
-			case h.msgChan <- item:
+			case msgChan <- item:
 			}
 
 			if err := h.getQueue(key, h.cfg.ConsumerQueueSize).BlockEnqueueContext(enqueueCtx, item); err != nil {
@@ -382,10 +383,10 @@ func completedQueueItem(value interface{}) (*sarama.ConsumerMessage, bool) {
 }
 
 func (h *consumerGroupHandler) collectBatch(session sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) ([]*sarama.ConsumerMessage, bool) {
+	ctx, cancel := claimContext(h.ctx, session.Context())
+	defer cancel()
 	select {
-	case <-h.ctx.Done():
-		return nil, false
-	case <-session.Context().Done():
+	case <-ctx.Done():
 		return nil, false
 	case msg, ok := <-claim.Messages():
 		if !ok {
@@ -406,9 +407,7 @@ func (h *consumerGroupHandler) collectBatch(session sarama.ConsumerGroupSession,
 		defer timer.Stop()
 		for len(batch) < h.cfg.ConsumerBatchSize {
 			select {
-			case <-h.ctx.Done():
-				return nil, false
-			case <-session.Context().Done():
+			case <-ctx.Done():
 				return nil, false
 			case <-timer.C:
 				return batch, true
@@ -456,7 +455,15 @@ label:
 
 	// 开始消费
 	// 当发生 rebalance 时，Consume 方法会重复调用，关闭老会话，创建新会话。
+	c.lock.Lock()
+	if !c.running.Load() {
+		c.lock.Unlock()
+		_ = consumerGroup.Close()
+		return
+	}
 	c.consumerGroup = consumerGroup
+	c.lock.Unlock()
+
 	ctx := context.Background()
 	for {
 		if !c.running.Load() {
@@ -480,18 +487,18 @@ func (c *KafkaClient) consume(fn func(message interface{}) error, deadLetterHand
 		dlHandler = deadLetterHandler[0]
 	}
 
-	runThread := func(tid int) {
+	runThread := func(tid int, msgChan <-chan *msgItem, closeChan chan<- struct{}, ctx context.Context) {
 		logger.Debug("[kafka-consumer] [%s-%d] started.", c.cfg.Name, tid)
 		defer func() {
-			c.closeChan <- struct{}{}
+			closeChan <- struct{}{}
 			logger.Debug("[kafka-consumer] [%s-%d] Exited.", c.cfg.Name, tid)
 		}()
 
 		for {
 			select {
-			case <-c.ctx.Done():
+			case <-ctx.Done():
 				return
-			case item, ok := <-c.msgChan:
+			case item, ok := <-msgChan:
 				if !ok || !c.running.Load() {
 					return
 				}
@@ -503,8 +510,11 @@ func (c *KafkaClient) consume(fn func(message interface{}) error, deadLetterHand
 			}
 		}
 	}
+	msgChan := c.msgChan
+	closeChan := c.closeChan
+	ctx := c.ctx
 	for i := 1; i <= c.cfg.ConsumerWorkerNum; i++ {
-		go runThread(i)
+		go runThread(i, msgChan, closeChan, ctx)
 	}
 }
 
@@ -526,18 +536,20 @@ func (c *KafkaClient) processMessage(
 
 			logger.Warn("[kafka-consumer] [%s] consume message failed [topic=%s] [partition=%d] [offset=%d] (retry %d/%d), will retry after %v. Error: %v",
 				c.cfg.Name, item.msg.Topic, item.msg.Partition, item.msg.Offset, item.retryCount, c.cfg.ConsumerRetryCount, item.retryDelay, err)
+			retryCtx := c.ctx
+			retryMsgChan := c.msgChan
 			go func(msg *msgItem) {
 				timer := time.NewTimer(msg.retryDelay)
 				defer timer.Stop()
 				select {
-				case <-c.ctx.Done():
+				case <-retryCtx.Done():
 					return
 				case <-timer.C:
 				}
 				select {
-				case <-c.ctx.Done():
+				case <-retryCtx.Done():
 					return
-				case c.msgChan <- msg:
+				case retryMsgChan <- msg:
 				}
 			}(item)
 			return false

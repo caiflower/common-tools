@@ -622,13 +622,25 @@ func valueLen(v reflect.Value) (int, bool) {
 	}
 }
 
+func (oai *OpenApiV3) ensureValidator() {
+	oai.mu.RLock()
+	v := oai.validator
+	oai.mu.RUnlock()
+	if v != nil {
+		return
+	}
+	oai.mu.Lock()
+	if oai.validator == nil {
+		oai.validator = newDefaultValidator()
+	}
+	oai.mu.Unlock()
+}
+
 func (oai *OpenApiV3) Validate(arg any) error {
 	if arg == nil {
 		return nil
 	}
-	if oai.validator == nil {
-		oai.validator = newDefaultValidator()
-	}
+	oai.ensureValidator()
 
 	val := reflect.ValueOf(arg)
 	for val.IsValid() && (val.Kind() == reflect.Interface || val.Kind() == reflect.Pointer) {

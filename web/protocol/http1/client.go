@@ -139,6 +139,7 @@ func (c *HostClient) SetDynamicConfig(dc *client.DynamicConfig) {
 	if c.StateObserve != nil {
 		go func() {
 			t := time.NewTicker(c.ObservationInterval)
+			defer t.Stop()
 			for {
 				select {
 				case <-c.closed:

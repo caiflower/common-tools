@@ -1,12 +1,14 @@
 package cluster
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/caiflower/common-tools/pkg/logger"
+	"github.com/caiflower/common-tools/pkg/syncx"
 )
 
 type reentrantCloseTracker struct {
@@ -27,20 +29,26 @@ func (r *reentrantCloseTracker) OnStartedFollowing(string) {}
 func (r *reentrantCloseTracker) OnStoppedFollowing()       {}
 func (r *reentrantCloseTracker) Close()                    {}
 
-// TestClusterCloseWithFullEventQueueDoesNotDeadlock verifies Close neither blocks on a full events channel nor deadlocks with JobTracker callbacks.
+// TestClusterCloseWithFullEventQueueDoesNotDeadlock verifies Close neither blocks on a full events channel
+// during releaseLeader nor deadlocks against a SpinLock with reentrant JobTracker callbacks.
 func TestClusterCloseWithFullEventQueueDoesNotDeadlock(t *testing.T) {
 	initMetrics()
 
+	ctx, cancel := context.WithCancel(context.Background())
+	curNode := &Node{name: "node-1"}
 	c := &Cluster{
 		config:      &Config{Enable: "true", Mode: modeSingle},
 		logger:      logger.DefaultLogger(),
-		lock:        &sync.Mutex{},
+		lock:        syncx.NewSpinLock(),
 		allNode:     &sync.Map{},
 		aliveNodes:  &sync.Map{},
 		jobTrackers: &sync.Map{},
+		curNode:     curNode,
+		leaderNode:  curNode,
+		state:       leader,
+		ctx:         ctx,
+		cancelFunc:  cancel,
 	}
-	c.curNode = &Node{name: "node-1"}
-	c.state = follower
 
 	events := make(chan *event, 2)
 	closeSuccess := make(chan bool)
@@ -68,6 +76,6 @@ func TestClusterCloseWithFullEventQueueDoesNotDeadlock(t *testing.T) {
 			t.Fatal("expected reentrant JobTracker callback to run before Close completed")
 		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("Cluster.Close deadlocked with full event queue / reentrant tracker")
+		t.Fatal("Cluster.Close deadlocked with full event queue / leaderNode / reentrant tracker")
 	}
 }

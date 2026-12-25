@@ -125,6 +125,7 @@ func (s *Server) Serve(c context.Context, conn network.Conn) (err error) {
 		_ = zw.Flush()
 		_ = zr.Release()
 		ctx.Reset()
+		ctx.SetContext(c)
 	}
 }
 
