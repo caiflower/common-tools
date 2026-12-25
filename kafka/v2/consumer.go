@@ -200,6 +200,21 @@ func (h *consumerGroupHandler) Cleanup(session sarama.ConsumerGroupSession) erro
 	return nil
 }
 
+func claimContext(parentCtx, sessionCtx context.Context) (context.Context, context.CancelFunc) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parentCtx)
+	if sessionCtx != nil {
+		stop := context.AfterFunc(sessionCtx, cancel)
+		return ctx, func() {
+			stop()
+			cancel()
+		}
+	}
+	return ctx, cancel
+}
+
 // ConsumeClaim sarama 调度时，对应每一个 partition，会启动一个 ConsumeClaim 协程，参数 claim 就代表一个分区
 func (h *consumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
 	h.sessionMu.Lock()
@@ -208,6 +223,8 @@ func (h *consumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSession,
 	if h.batchMode {
 		return h.consumeClaimBatch(session, claim)
 	}
+	enqueueCtx, cancelEnqueue := claimContext(h.ctx, session.Context())
+	defer cancelEnqueue()
 	for {
 		select {
 		case msg, ok := <-claim.Messages():
@@ -220,20 +237,25 @@ func (h *consumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSession,
 
 			key := topicPartitionKey(msg.Topic, msg.Partition)
 			select {
-			case <-h.ctx.Done():
+			case <-enqueueCtx.Done():
 				logger.Info("[ConsumeClaim] consumer is closed. [key:%s]", key)
 				return nil
 			case h.msgChan <- item:
 			}
 
-			h.getQueue(key, h.cfg.ConsumerQueueSize).BlockEnqueue(item)
-		case <-session.Context().Done(): //表示内部会话已关闭，这里一定要退出去，否则会导致 rebalance 超时
+			if err := h.getQueue(key, h.cfg.ConsumerQueueSize).BlockEnqueueContext(enqueueCtx, item); err != nil {
+				logger.Info("[ConsumeClaim] enqueue canceled. [key:%s] [err:%v]", key, err)
+				return nil
+			}
+		case <-enqueueCtx.Done(): //表示内部会话已关闭，这里一定要退出去，否则会导致 rebalance 超时
 			return nil
 		}
 	}
 }
 
 func (h *consumerGroupHandler) consumeClaimBatch(session sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
+	enqueueCtx, cancelEnqueue := claimContext(h.ctx, session.Context())
+	defer cancelEnqueue()
 	for {
 		messages, ok := h.collectBatch(session, claim)
 		if !ok {
@@ -243,14 +265,17 @@ func (h *consumerGroupHandler) consumeClaimBatch(session sarama.ConsumerGroupSes
 		item := newBatchItem(messages)
 		key := topicPartitionKey(claim.Topic(), claim.Partition())
 		queue := h.getQueue(key, batchQueueCapacity(h.cfg.ConsumerQueueSize, h.cfg.ConsumerBatchSize))
-		queue.BlockEnqueue(item)
+		if err := queue.BlockEnqueueContext(enqueueCtx, item); err != nil {
+			logger.Info("[ConsumeClaim] batch enqueue canceled. [key:%s] [err:%v]", key, err)
+			return nil
+		}
 
 		batchChan, ok := h.ensureBatchWorker(key)
 		if !ok {
 			return nil
 		}
 		select {
-		case <-h.ctx.Done():
+		case <-enqueueCtx.Done():
 			logger.Info("[ConsumeClaim] consumer is closed. [key:%s]", key)
 			return nil
 		case batchChan <- item:
@@ -462,15 +487,19 @@ func (c *KafkaClient) consume(fn func(message interface{}) error, deadLetterHand
 			logger.Debug("[kafka-consumer] [%s-%d] Exited.", c.cfg.Name, tid)
 		}()
 
-		for item := range c.msgChan {
-			// if close， return immediately
-			if !c.running.Load() {
+		for {
+			select {
+			case <-c.ctx.Done():
 				return
-			}
+			case item, ok := <-c.msgChan:
+				if !ok || !c.running.Load() {
+					return
+				}
 
-			completed := c.processMessage(item, fn, dlHandler)
-			if completed {
-				item.markDone()
+				completed := c.processMessage(item, fn, dlHandler)
+				if completed {
+					item.markDone()
+				}
 			}
 		}
 	}

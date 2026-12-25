@@ -24,7 +24,6 @@ import (
 	"syscall"
 
 	"github.com/caiflower/common-tools/pkg/logger"
-	"github.com/caiflower/common-tools/pkg/syncx"
 )
 
 // DefaultResourceManger
@@ -91,7 +90,7 @@ type resourceManger struct {
 	running             bool
 }
 
-var DefaultResourceManger = &resourceManger{lock: syncx.NewSpinLock()}
+var DefaultResourceManger = &resourceManger{lock: &sync.Mutex{}}
 
 func (rm *resourceManger) Add(resource Resource) {
 	rm.AddWithOrder(resource, 1)
@@ -152,30 +151,43 @@ func (rm *resourceManger) AddDaemon(daemon DaemonResource) {
 }
 
 func (rm *resourceManger) Signal() {
-	if !rm.running {
-		rm.lock.Lock()
-		if !rm.running {
-			rm.running = true
+	resources, started := rm.beginSignal()
+	if !started {
+		return
+	}
 
-			// start resources in reverse close order, so that downstream
-			// dependencies (db/cache) are ready before the servers.
-			rm.sortByOrder()
-
-			for _, resource := range rm.pagePackageResource {
-				if err := resource.Start(); err != nil {
-					logger.Fatal("Signal failed. Start '%s' resource failed. Error: %s", resource.Name(), err.Error())
-				}
-			}
-
-			sign := make(chan os.Signal, 1)
-			signal.Notify(sign, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
-			rm.lock.Unlock()
-			s := <-sign
-			logger.Info("Accept signal %s. The application is shutting down...", s)
-			rm.destroy()
-			rm.running = false
+	for _, resource := range resources {
+		if err := resource.Start(); err != nil {
+			logger.Fatal("Signal failed. Start '%s' resource failed. Error: %s", resource.Name(), err.Error())
 		}
 	}
+
+	sign := make(chan os.Signal, 1)
+	signal.Notify(sign, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
+	defer signal.Stop(sign)
+	s := <-sign
+	logger.Info("Accept signal %s. The application is shutting down...", s)
+	rm.destroy()
+	rm.finishSignal()
+}
+
+func (rm *resourceManger) beginSignal() ([]packageResource, bool) {
+	rm.lock.Lock()
+	defer rm.lock.Unlock()
+	if rm.running {
+		return nil, false
+	}
+	rm.running = true
+	rm.sortByOrder()
+	snapshot := make([]packageResource, len(rm.pagePackageResource))
+	copy(snapshot, rm.pagePackageResource)
+	return snapshot, true
+}
+
+func (rm *resourceManger) finishSignal() {
+	rm.lock.Lock()
+	defer rm.lock.Unlock()
+	rm.running = false
 }
 
 // sortByOrder sorts resources by close order descending, so that iterating in
@@ -187,9 +199,13 @@ func (rm *resourceManger) sortByOrder() {
 }
 
 func (rm *resourceManger) destroy() {
+	rm.lock.Lock()
 	rm.sortByOrder()
+	snapshot := make([]packageResource, len(rm.pagePackageResource))
+	copy(snapshot, rm.pagePackageResource)
+	rm.lock.Unlock()
 
-	for i := len(rm.pagePackageResource) - 1; i >= 0; i-- {
-		rm.pagePackageResource[i].Close()
+	for i := len(snapshot) - 1; i >= 0; i-- {
+		snapshot[i].Close()
 	}
 }

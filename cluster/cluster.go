@@ -399,61 +399,62 @@ func (c *Cluster) Close() {
 		return
 	}
 
-	c.lock.Lock()
-	defer c.lock.Unlock()
+	var closeSuccess chan bool
+	func() {
+		c.lock.Lock()
+		defer c.lock.Unlock()
 
-	if c.IsClosed() {
-		return
-	}
-
-	// 缩容或重启时，其他节点会通过各自的心跳/发现机制感知到拓扑变化，无需显式通知
-	c.releaseLeader()
-
-	c.ctxLock.RLock()
-	cancel := c.cancelFunc
-	c.ctxLock.RUnlock()
-	if cancel != nil {
-		cancel()
-	}
-	c.curNode.clean()
-
-	atomic.StoreUint32(&c.state, closed)
-
-	if m := c.heartbeatStreams.Load(); m != nil {
-		m.stopAll()
-	}
-
-	c.aliveNodes.Range(func(key, value interface{}) bool {
-		node := value.(*Node)
-		if node.name != c.GetMyName() {
-			node.close()
+		if c.IsClosed() {
+			return
 		}
-		return true
-	})
 
-	if c.grpcServer != nil {
-		c.grpcServer.Stop()
-	}
+		// 缩容或重启时，其他节点会通过各自的心跳/发现机制感知到拓扑变化，无需显式通知
+		c.releaseLeader()
 
-	sentClose := false
-	c.eventMu.Lock()
-	if c.events != nil && !c.eventsClosed {
-		c.events <- &event{eventNameClose, atomic.LoadUint32(&c.state), c.GetMyName(), ""}
-		c.eventsClosed = true
-		close(c.events)
-		sentClose = true
-	}
-	c.eventMu.Unlock()
-
-	c.jobTrackers.Range(func(key, value interface{}) bool {
-		if closer, ok := value.(global.Resource); ok {
-			closer.Close()
+		c.ctxLock.RLock()
+		cancel := c.cancelFunc
+		c.ctxLock.RUnlock()
+		if cancel != nil {
+			cancel()
 		}
-		return true
-	})
+		c.curNode.clean()
 
-	if sentClose && c.closeSuccess != nil {
-		<-c.closeSuccess
+		atomic.StoreUint32(&c.state, closed)
+
+		if m := c.heartbeatStreams.Load(); m != nil {
+			m.stopAll()
+		}
+
+		c.aliveNodes.Range(func(key, value interface{}) bool {
+			node := value.(*Node)
+			if node.name != c.GetMyName() {
+				node.close()
+			}
+			return true
+		})
+
+		if c.grpcServer != nil {
+			c.grpcServer.Stop()
+		}
+
+		c.eventMu.Lock()
+		if c.events != nil && !c.eventsClosed {
+			c.eventsClosed = true
+			close(c.events)
+			closeSuccess = c.closeSuccess
+		}
+		c.eventMu.Unlock()
+
+		c.jobTrackers.Range(func(key, value interface{}) bool {
+			if closer, ok := value.(global.Resource); ok {
+				closer.Close()
+			}
+			return true
+		})
+	}()
+
+	if closeSuccess != nil {
+		<-closeSuccess
 	}
 	c.logger.Info("[cluster] closed")
 }

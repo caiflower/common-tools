@@ -96,8 +96,6 @@ func (c *KafkaClient) Close() {
 	}
 
 	if c.msgChan != nil {
-		close(c.msgChan)
-
 		for i := 1; i <= c.cfg.ConsumerWorkerNum; i++ {
 			<-c.closeChan
 		}

@@ -17,6 +17,7 @@
 package basic
 
 import (
+	"context"
 	"errors"
 	"sync"
 )
@@ -92,6 +93,38 @@ func (q *SafeRingQueue) BlockEnqueue(val interface{}) {
 	q.tail = (q.tail + 1) % q.capacity
 	q.size++
 	q.notEmpty.Signal() // 唤醒可能等待的 Dequeue
+}
+
+// BlockEnqueueContext blocks until val is enqueued or ctx is canceled.
+func (q *SafeRingQueue) BlockEnqueueContext(ctx context.Context, val interface{}) error {
+	if ctx == nil {
+		q.BlockEnqueue(val)
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	stop := context.AfterFunc(ctx, func() {
+		q.mu.Lock()
+		q.notFull.Broadcast()
+		q.mu.Unlock()
+	})
+	defer stop()
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for q.size == q.capacity {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		q.notFull.Wait()
+	}
+	q.data[q.tail] = val
+	q.tail = (q.tail + 1) % q.capacity
+	q.size++
+	q.notEmpty.Signal()
+	return nil
 }
 
 func (q *SafeRingQueue) BlockDequeue() interface{} {

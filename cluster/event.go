@@ -104,12 +104,13 @@ func (c *Cluster) consumeEvent(events <-chan *event, closeSuccess chan bool) {
 				jt.OnStoppedFollowing()
 			})
 		case eventNameClose:
-			close(closeSuccess)
 			c.logger.Debug("[cluster] %s closed, status=%s", ev.nodeName, getStatusName(ev.clusterStat))
 		default:
 			c.logger.Warn("[cluster] unknown event type: %s", ev.name)
 		}
 	}
+	c.logger.Debug("[cluster] %s closed, status=%s", c.GetMyName(), getStatusName(atomic.LoadUint32(&c.state)))
+	close(closeSuccess)
 }
 
 func getStatusName(s uint32) string {

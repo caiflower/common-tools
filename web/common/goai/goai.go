@@ -148,7 +148,7 @@ func (oai *OpenApiV3) Add(in AddInput) error {
 	}
 }
 
-func (oai OpenApiV3) String() string {
+func (oai *OpenApiV3) String() string {
 	oai.mu.RLock()
 	defer oai.mu.RUnlock()
 

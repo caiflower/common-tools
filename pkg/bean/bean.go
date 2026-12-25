@@ -49,11 +49,33 @@ type beanManager struct {
 }
 
 func Ioc() {
-	beanContext.lock.RLock()
-	defer beanContext.lock.RUnlock()
-	for k, v := range beanContext.beanMap {
+	beans := snapshotBeans()
+	for k, v := range beans {
 		writeBean(k, v)
 	}
+}
+
+func snapshotBeans() map[string]interface{} {
+	beanContext.lock.RLock()
+	defer beanContext.lock.RUnlock()
+
+	snapshot := make(map[string]interface{}, len(beanContext.beanMap))
+	for k, v := range beanContext.beanMap {
+		snapshot[k] = v
+	}
+	return snapshot
+}
+
+func findAssignableBean(targetType reflect.Type) interface{} {
+	beanContext.lock.RLock()
+	defer beanContext.lock.RUnlock()
+
+	for _, v := range beanContext.beanMap {
+		if reflect.TypeOf(v).AssignableTo(targetType) {
+			return v
+		}
+	}
+	return nil
 }
 
 func writeBean(beanName string, bean interface{}) {
@@ -103,13 +125,7 @@ func writeBean(beanName string, bean interface{}) {
 			case reflect.Interface:
 				fieldBean = GetBean(getBeanNameFromType(field.Type()))
 				if fieldBean == nil {
-					beanContext.lock.RLock()
-					defer beanContext.lock.RUnlock()
-					for _, v := range beanContext.beanMap {
-						if reflect.TypeOf(v).AssignableTo(field.Type()) {
-							fieldBean = v
-						}
-					}
+					fieldBean = findAssignableBean(field.Type())
 				}
 			case reflect.Ptr:
 				fieldBean = GetBean(getBeanNameFromType(fieldType.Type))

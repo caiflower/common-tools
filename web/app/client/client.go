@@ -493,43 +493,50 @@ func (c *Client) do(ctx context.Context, req *protocol.Request, resp *protocol.R
 	host := uri.Host()
 	startCleaner := false
 
+	h := string(host)
 	c.mLock.Lock()
-
 	m := c.m
 	if isTLS {
 		m = c.ms
 	}
-
-	h := string(host)
 	hc := m[h]
+	var cf suite.ClientFactory
 	if hc == nil {
 		if c.clientFactory == nil {
 			// http1 client by default
 			c.clientFactory = factory.NewClientFactory(newHttp1OptionFromClient(c))
 		}
-		hc, _ = c.clientFactory.NewHostClient()
-		hc.SetDynamicConfig(&client.DynamicConfig{
+		cf = c.clientFactory
+	}
+	c.mLock.Unlock()
+
+	if hc == nil {
+		newHC, _ := cf.NewHostClient()
+		newHC.SetDynamicConfig(&client.DynamicConfig{
 			Addr:     utils.AddMissingPort(h, isTLS),
 			ProxyURI: proxyURI,
 			IsTLS:    isTLS,
 		})
 
-		// re-configure hook
+		// Run external hook outside mLock to prevent re-entrant deadlocks or lock leaks on panic.
 		if c.options.HostClientConfigHook != nil {
-			err = c.options.HostClientConfigHook(hc)
-			if err != nil {
-				c.mLock.Unlock()
+			if err = c.options.HostClientConfigHook(newHC); err != nil {
 				return err
 			}
 		}
 
-		m[h] = hc
-		if len(m) == 1 {
-			startCleaner = true
+		c.mLock.Lock()
+		if existing := m[h]; existing != nil {
+			hc = existing
+		} else {
+			m[h] = newHC
+			hc = newHC
+			if len(m) == 1 {
+				startCleaner = true
+			}
 		}
+		c.mLock.Unlock()
 	}
-
-	c.mLock.Unlock()
 
 	if startCleaner {
 		go c.cleaner(isTLS)
