@@ -491,10 +491,10 @@ func (c *Cluster) releaseLeader() {
 	}
 }
 
-func (c *Cluster) clearLeaderOnClose() string {
+func (c *Cluster) clearLeaderOnClose() {
 	c.leaderLock.Lock()
 	defer c.leaderLock.Unlock()
-	return c.clearLeaderLocked()
+	_ = c.clearLeaderLocked()
 }
 
 // advanceTermUnlessStale atomically raises the term to term, or reports false if the current term is already higher.

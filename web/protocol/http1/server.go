@@ -53,6 +53,8 @@ func (s *Server) Serve(c context.Context, conn network.Conn) (err error) {
 	zw = ctx.GetWriter()
 
 	defer func() {
+		ctx.Reset()
+		ctx.SetContext(nil)
 		s.GetCtxPool().Put(ctx)
 		_ = conn.Close()
 	}()

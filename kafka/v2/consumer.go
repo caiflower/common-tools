@@ -258,7 +258,7 @@ func (h *consumerGroupHandler) consumeClaimBatch(session sarama.ConsumerGroupSes
 	enqueueCtx, cancelEnqueue := claimContext(h.ctx, session.Context())
 	defer cancelEnqueue()
 	for {
-		messages, ok := h.collectBatch(session, claim)
+		messages, ok := h.collectBatchWithContext(enqueueCtx, claim)
 		if !ok {
 			return nil
 		}
@@ -385,6 +385,10 @@ func completedQueueItem(value interface{}) (*sarama.ConsumerMessage, bool) {
 func (h *consumerGroupHandler) collectBatch(session sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) ([]*sarama.ConsumerMessage, bool) {
 	ctx, cancel := claimContext(h.ctx, session.Context())
 	defer cancel()
+	return h.collectBatchWithContext(ctx, claim)
+}
+
+func (h *consumerGroupHandler) collectBatchWithContext(ctx context.Context, claim sarama.ConsumerGroupClaim) ([]*sarama.ConsumerMessage, bool) {
 	select {
 	case <-ctx.Done():
 		return nil, false

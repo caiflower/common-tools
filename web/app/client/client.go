@@ -537,9 +537,11 @@ func (c *Client) do(ctx context.Context, req *protocol.Request, resp *protocol.R
 			}
 		}
 
+		var closeNewHC bool
 		c.mLock.Lock()
 		if existing := m[h]; existing != nil {
 			hc = existing
+			closeNewHC = true
 		} else {
 			m[h] = newHC
 			hc = newHC
@@ -549,6 +551,13 @@ func (c *Client) do(ctx context.Context, req *protocol.Request, resp *protocol.R
 			}
 		}
 		c.mLock.Unlock()
+
+		if closeNewHC {
+			stored = true
+			if closer, ok := newHC.(io.Closer); ok {
+				_ = closer.Close()
+			}
+		}
 	}
 
 	if startCleaner {

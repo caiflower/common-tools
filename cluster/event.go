@@ -21,6 +21,8 @@ import (
 	"runtime/debug"
 	"sync/atomic"
 	"time"
+
+	"github.com/petermattis/goid"
 )
 
 const (
@@ -63,18 +65,45 @@ func (c *Cluster) forEachJobTracker(fn func(JobTracker)) {
 	})
 }
 
-func (c *Cluster) consumeEvent(events <-chan *event, closeSuccess chan bool) {
-	defer close(closeSuccess)
+type dispatchedRoles struct {
+	leading   bool
+	following bool
+}
 
+func (c *Cluster) consumeEvent(events <-chan *event, closeFinished chan struct{}) {
+	c.consumerGID.Store(goid.Get())
+	defer func() {
+		c.consumerGID.Store(0)
+		close(closeFinished)
+	}()
+
+	var roles dispatchedRoles
 	for ev := range events {
-		c.dispatchEvent(ev)
+		c.dispatchEvent(ev, &roles)
 	}
+
+	if roles.leading {
+		c.dispatchEvent(&event{
+			name:        eventNameUnsignMaster,
+			clusterStat: closed,
+			nodeName:    c.GetMyName(),
+		}, &roles)
+	}
+	if roles.following {
+		c.dispatchEvent(&event{
+			name:        eventNameUnsignFollower,
+			clusterStat: closed,
+			nodeName:    c.GetMyName(),
+		}, &roles)
+	}
+
 	if c.logger != nil {
 		c.logger.Debug("[cluster] %s closed, status=%s", c.GetMyName(), getStatusName(atomic.LoadUint32(&c.state)))
 	}
+	c.finishClose()
 }
 
-func (c *Cluster) dispatchEvent(ev *event) {
+func (c *Cluster) dispatchEvent(ev *event, roles *dispatchedRoles) {
 	defer func() {
 		if r := recover(); r != nil {
 			fmt.Printf("%s [ERROR] - Got a runtime error %s. %s\n%s", time.Now().Format("2006-01-02 15:04:05"), "consumeEvent", r, string(debug.Stack()))
@@ -85,18 +114,21 @@ func (c *Cluster) dispatchEvent(ev *event) {
 	case eventNameStartUp:
 		c.logger.Debug("[cluster] %s started, status=%s", ev.nodeName, getStatusName(ev.clusterStat))
 	case eventNameSignFollower:
+		roles.following = true
 		c.logger.Debug("[cluster] %s became follower, status=%s", ev.nodeName, getStatusName(ev.clusterStat))
 		c.updateMetrics(false)
 		c.forEachJobTracker(func(jt JobTracker) {
 			jt.OnStartedFollowing(ev.leaderName)
 		})
 	case eventNameSignMaster:
+		roles.leading = true
 		c.logger.Debug("[cluster] %s became leader, status=%s", ev.nodeName, getStatusName(ev.clusterStat))
 		c.updateMetrics(true)
 		c.forEachJobTracker(func(jt JobTracker) {
 			jt.OnStartedLeading()
 		})
 	case eventNameUnsignMaster:
+		roles.leading = false
 		c.logger.Debug("[cluster] %s stepped down as leader, status=%s", ev.nodeName, getStatusName(ev.clusterStat))
 		c.updateMetrics(false)
 		c.forEachJobTracker(func(jt JobTracker) {
@@ -107,6 +139,7 @@ func (c *Cluster) dispatchEvent(ev *event) {
 	case eventNameElectionFinish:
 		c.logger.Debug("[cluster] %s election finished, status=%s", ev.nodeName, getStatusName(ev.clusterStat))
 	case eventNameUnsignFollower:
+		roles.following = false
 		c.logger.Debug("[cluster] %s lost leader, status=%s", ev.nodeName, getStatusName(ev.clusterStat))
 		c.updateMetrics(false)
 		c.forEachJobTracker(func(jt JobTracker) {

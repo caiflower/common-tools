@@ -31,6 +31,7 @@ import (
 	"github.com/caiflower/common-tools/pkg/syncx"
 	"github.com/caiflower/common-tools/pkg/tools"
 	redisv2 "github.com/caiflower/common-tools/redis/v2"
+	"github.com/petermattis/goid"
 	"google.golang.org/grpc"
 )
 
@@ -159,8 +160,8 @@ type Cluster struct {
 	eventMu                  sync.RWMutex
 	eventsClosed             bool
 	jobTrackers              *sync.Map
-	closeSuccess             chan bool
 	closeFinished            chan struct{}
+	consumerGID              atomic.Int64
 	currentReplicas          atomic.Value
 	connectLock              sync.Mutex
 	reconnectPending         uint32
@@ -241,7 +242,7 @@ func NewClusterWithArgs(config Config, options ...ClusterOption) (*Cluster, erro
 		aliveNodes:         &sync.Map{},
 		state:              _init,
 		logger:             logger.DefaultLogger(),
-		lock:               syncx.NewSpinLock(),
+		lock:               &sync.Mutex{},
 		votesMap:           make(map[int]string),
 		votesLock:          syncx.NewSpinLock(),
 		jobTrackers:        &sync.Map{},
@@ -344,12 +345,12 @@ func (c *Cluster) Start() error {
 	}
 
 	events := make(chan *event, 100)
-	closeSuccess := make(chan bool)
+	closeFinished := make(chan struct{})
 	c.eventMu.Lock()
 	c.events = events
 	c.eventsClosed = false
 	c.eventMu.Unlock()
-	c.closeSuccess = closeSuccess
+	c.closeFinished = closeFinished
 
 	switch c.config.Mode {
 	case modeSingle:
@@ -366,7 +367,7 @@ func (c *Cluster) Start() error {
 		go c.heartbeat(ctx, hbManager)
 	}
 
-	go c.consumeEvent(events, closeSuccess)
+	go c.consumeEvent(events, closeFinished)
 	c.createEvent(eventNameStartUp, "")
 	c.logger.Info("[cluster] startup success")
 
@@ -406,14 +407,13 @@ func (c *Cluster) setStateUnlessClosed(s uint32) bool {
 }
 
 func (c *Cluster) Close() {
-	if c.IsClosed() || !c.IsEnable() {
+	if !c.IsEnable() {
 		return
 	}
 
 	var (
-		closeSuccess  chan bool
 		closeFinished chan struct{}
-		unsignEvName  string
+		hasConsumer   bool
 		closedByMe    bool
 	)
 	func() {
@@ -421,11 +421,10 @@ func (c *Cluster) Close() {
 		defer c.lock.Unlock()
 
 		if c.IsClosed() {
+			closeFinished = c.closeFinished
 			return
 		}
 		closedByMe = true
-		closeFinished = make(chan struct{})
-		c.closeFinished = closeFinished
 
 		// Mark closed and cancel lifecycle context first so reentrant Close()
 		// short-circuits and shutdown never blocks on c.events while holding c.lock.
@@ -438,9 +437,9 @@ func (c *Cluster) Close() {
 			cancel()
 		}
 
-		// Clear leader state without writing to c.events; the unsign callback is
-		// dispatched after consumeEvent drains so it is neither dropped nor deadlocked.
-		unsignEvName = c.clearLeaderOnClose()
+		// Clear leader state without writing to c.events; consumeEvent dispatches
+		// final unsign callbacks from its tracked dispatched roles after draining.
+		c.clearLeaderOnClose()
 		c.curNode.clean()
 
 		if m := c.heartbeatStreams.Load(); m != nil {
@@ -463,28 +462,31 @@ func (c *Cluster) Close() {
 		if c.events != nil && !c.eventsClosed {
 			c.eventsClosed = true
 			close(c.events)
-			closeSuccess = c.closeSuccess
+			hasConsumer = true
+			closeFinished = c.closeFinished
 		}
 		c.eventMu.Unlock()
+
+		if !hasConsumer {
+			closeFinished = make(chan struct{})
+			c.closeFinished = closeFinished
+		}
 	}()
 
-	if !closedByMe {
+	if closedByMe && !hasConsumer {
+		defer close(closeFinished)
+		c.finishClose()
 		return
 	}
-	defer close(closeFinished)
 
-	if closeSuccess != nil {
-		<-closeSuccess
+	// Do not wait on closeFinished from inside consumeEvent itself; consumeEvent
+	// finishes draining, dispatches final unsign callbacks, and closes closeFinished.
+	if closeFinished != nil && goid.Get() != c.consumerGID.Load() {
+		<-closeFinished
 	}
+}
 
-	if unsignEvName != "" {
-		c.dispatchEvent(&event{
-			name:        unsignEvName,
-			clusterStat: closed,
-			nodeName:    c.GetMyName(),
-		})
-	}
-
+func (c *Cluster) finishClose() {
 	c.jobTrackers.Range(func(key, value interface{}) bool {
 		if closer, ok := value.(global.Resource); ok {
 			closer.Close()
@@ -492,7 +494,9 @@ func (c *Cluster) Close() {
 		return true
 	})
 
-	c.logger.Info("[cluster] closed")
+	if c.logger != nil {
+		c.logger.Info("[cluster] closed")
+	}
 }
 
 func (c *Cluster) IsClosed() bool {
