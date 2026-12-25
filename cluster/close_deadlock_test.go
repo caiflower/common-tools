@@ -12,8 +12,9 @@ import (
 )
 
 type reentrantCloseTracker struct {
-	c       *Cluster
-	started atomic.Bool
+	c              *Cluster
+	started        atomic.Bool
+	stoppedLeading atomic.Bool
 }
 
 var _ JobTracker = (*reentrantCloseTracker)(nil)
@@ -24,7 +25,7 @@ func (r *reentrantCloseTracker) OnStartedLeading() {
 	// Calling Close from inside a JobTracker callback must not deadlock against c.lock.
 	r.c.Close()
 }
-func (r *reentrantCloseTracker) OnStoppedLeading()         {}
+func (r *reentrantCloseTracker) OnStoppedLeading()         { r.stoppedLeading.Store(true) }
 func (r *reentrantCloseTracker) OnStartedFollowing(string) {}
 func (r *reentrantCloseTracker) OnStoppedFollowing()       {}
 func (r *reentrantCloseTracker) Close()                    {}
@@ -74,6 +75,9 @@ func TestClusterCloseWithFullEventQueueDoesNotDeadlock(t *testing.T) {
 	case <-done:
 		if !tracker.started.Load() {
 			t.Fatal("expected reentrant JobTracker callback to run before Close completed")
+		}
+		if !tracker.stoppedLeading.Load() {
+			t.Fatal("expected OnStoppedLeading callback to fire on Close")
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("Cluster.Close deadlocked with full event queue / leaderNode / reentrant tracker")

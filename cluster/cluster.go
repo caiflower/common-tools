@@ -160,6 +160,7 @@ type Cluster struct {
 	eventsClosed             bool
 	jobTrackers              *sync.Map
 	closeSuccess             chan bool
+	closeFinished            chan struct{}
 	currentReplicas          atomic.Value
 	connectLock              sync.Mutex
 	reconnectPending         uint32
@@ -292,10 +293,10 @@ func (c *Cluster) Name() string {
 
 func (c *Cluster) Start() error {
 	c.lock.Lock()
-	for prevClose := c.closeSuccess; prevClose != nil && atomic.LoadUint32(&c.state) == closed; prevClose = c.closeSuccess {
+	for prevClose := c.closeFinished; prevClose != nil && atomic.LoadUint32(&c.state) == closed; prevClose = c.closeFinished {
 		select {
 		case <-prevClose:
-			c.closeSuccess = nil
+			c.closeFinished = nil
 		default:
 			c.lock.Unlock()
 			<-prevClose
@@ -409,8 +410,12 @@ func (c *Cluster) Close() {
 		return
 	}
 
-	var closeSuccess chan bool
-	var closedByMe bool
+	var (
+		closeSuccess  chan bool
+		closeFinished chan struct{}
+		unsignEvName  string
+		closedByMe    bool
+	)
 	func() {
 		c.lock.Lock()
 		defer c.lock.Unlock()
@@ -419,9 +424,11 @@ func (c *Cluster) Close() {
 			return
 		}
 		closedByMe = true
+		closeFinished = make(chan struct{})
+		c.closeFinished = closeFinished
 
-		// Mark closed and cancel lifecycle context before releasing leader so
-		// releaseLeader cannot block on a full events channel while holding c.lock.
+		// Mark closed and cancel lifecycle context first so reentrant Close()
+		// short-circuits and shutdown never blocks on c.events while holding c.lock.
 		atomic.StoreUint32(&c.state, closed)
 
 		c.ctxLock.RLock()
@@ -431,8 +438,9 @@ func (c *Cluster) Close() {
 			cancel()
 		}
 
-		// 缩容或重启时，其他节点会通过各自的心跳/发现机制感知到拓扑变化，无需显式通知
-		c.releaseLeader()
+		// Clear leader state without writing to c.events; the unsign callback is
+		// dispatched after consumeEvent drains so it is neither dropped nor deadlocked.
+		unsignEvName = c.clearLeaderOnClose()
 		c.curNode.clean()
 
 		if m := c.heartbeatStreams.Load(); m != nil {
@@ -463,9 +471,18 @@ func (c *Cluster) Close() {
 	if !closedByMe {
 		return
 	}
+	defer close(closeFinished)
 
 	if closeSuccess != nil {
 		<-closeSuccess
+	}
+
+	if unsignEvName != "" {
+		c.dispatchEvent(&event{
+			name:        unsignEvName,
+			clusterStat: closed,
+			nodeName:    c.GetMyName(),
+		})
 	}
 
 	c.jobTrackers.Range(func(key, value interface{}) bool {
