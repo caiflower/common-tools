@@ -1,0 +1,46 @@
+package metric
+
+import (
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+)
+
+// TestSaveMetricConcurrentFirstInitDoesNotLeakLock verifies concurrent first-time path registration unlocks properly.
+func TestSaveMetricConcurrentFirstInitDoesNotLeakLock(t *testing.T) {
+	const (
+		rounds     = 20
+		goroutines = 32
+	)
+
+	for r := 0; r < rounds; r++ {
+		racePath := fmt.Sprintf("/test/race-path-%d", r)
+		nextPath := fmt.Sprintf("/test/next-path-%d", r)
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(goroutines)
+		for i := 0; i < goroutines; i++ {
+			go func() {
+				defer wg.Done()
+				<-start
+				SaveMetric("test-web", "200", "POST", racePath, 0.05)
+			}()
+		}
+		close(start)
+
+		done := make(chan struct{})
+		go func() {
+			wg.Wait()
+			SaveMetric("test-web", "200", "POST", nextPath, 0.1)
+			close(done)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("SaveMetric deadlocked after concurrent first init on %s -> %s", racePath, nextPath)
+		}
+	}
+}

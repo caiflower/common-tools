@@ -50,39 +50,38 @@ func init() {
 }
 
 func SaveMetric(web string, code string, method, path string, seconds float64) {
-	//_costHistogram, ok := metric.costHistograms.Load(path)
-	_costSecondHistogram, ok := metric.secondsHistogram.Load(path)
-
-	if !ok {
-		metric.lock.Lock()
-		//_costHistogram, ok = metric.costHistograms.Load(path)
-		_costSecondHistogram, ok = metric.secondsHistogram.Load(path)
-
-		if !ok {
-			constLabels := prometheus.Labels{"ip": env.GetLocalHostIP()}
-			if env.GetNamespace() != "" {
-				constLabels["namespace"] = env.GetNamespace()
-				constLabels["app"] = env.GetApp()
-			}
-			constLabels["handler"] = path
-
-			//_costHistogram = prometheus.NewHistogram(prometheus.HistogramOpts{Name: "http_request_duration", Help: "http_request_duration_milliseconds_bucket", Buckets: buckets, ConstLabels: constLabels})
-			_costSecondHistogram = prometheus.NewHistogram(prometheus.HistogramOpts{Name: "http_request_duration_seconds", Help: "http_request_duration_seconds_bucket", Buckets: secondBuckets, ConstLabels: constLabels})
-
-			//prometheus.Register(_costHistogram.(prometheus.Histogram))
-			prometheus.Register(_costSecondHistogram.(prometheus.Histogram))
-
-			//metric.costHistograms.Store(path, _costHistogram)
-			metric.secondsHistogram.Store(path, _costSecondHistogram)
-
-			metric.lock.Unlock()
-		}
-	}
-
-	//costHistogram := _costHistogram.(prometheus.Histogram)
-	costSecondHistogram := _costSecondHistogram.(prometheus.Histogram)
+	costSecondHistogram := metric.getOrCreateSecondsHistogram(path)
 
 	metric.httpRequestTotal.WithLabelValues(web, code, method, path).Inc()
-	//costHistogram.Observe(float64(millSeconds))
 	costSecondHistogram.Observe(seconds)
+}
+
+func (m *HttpMetric) getOrCreateSecondsHistogram(path string) prometheus.Histogram {
+	if h, ok := m.secondsHistogram.Load(path); ok {
+		return h.(prometheus.Histogram)
+	}
+
+	m.lock.Lock()
+	defer m.lock.Unlock()
+
+	if h, ok := m.secondsHistogram.Load(path); ok {
+		return h.(prometheus.Histogram)
+	}
+
+	constLabels := prometheus.Labels{"ip": env.GetLocalHostIP()}
+	if env.GetNamespace() != "" {
+		constLabels["namespace"] = env.GetNamespace()
+		constLabels["app"] = env.GetApp()
+	}
+	constLabels["handler"] = path
+
+	h := prometheus.NewHistogram(prometheus.HistogramOpts{
+		Name:        "http_request_duration_seconds",
+		Help:        "http_request_duration_seconds_bucket",
+		Buckets:     secondBuckets,
+		ConstLabels: constLabels,
+	})
+	prometheus.Register(h)
+	m.secondsHistogram.Store(path, h)
+	return h
 }
